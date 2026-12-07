@@ -1,5 +1,10 @@
 # QQ ↔ DeepSeek Harness 桥接
 
+> **这是四个 AI 模型共同完成的项目。**
+> 设计、评审与问题定位由 **DeepSeek**、**Claude**、**GPT**、**Gemini** 四家交叉完成（互相评审、互相挑错）；
+> 代码实现、回归测试与线上运维由主控 agent 执行；人类作者负责搭建环境、提出需求与最终验收。
+> 详细分工与"AI 协作开发"的如实说明见 [AUTHORS.md](AUTHORS.md)。
+
 把 QQ 群和私聊接到 [DeepSeek Harness](https://github.com/deepseek-ai/dsh) agent 上，并附带语音、生图、生视频、B站搬运等能力。
 
 单文件主程序（`bridge.mjs`，约 3200 行），Node ≥ 22，Linux 单机部署，无构建步骤、无前端框架依赖。
