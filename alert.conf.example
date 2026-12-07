@@ -1,0 +1,14 @@
+# 带外告警配置（复制成 alert.conf 并 chmod 600）
+#
+# 发件人必须是「生成授权码的那个邮箱」，否则 QQ 返回 535 Login fail。
+# 本机实测：发件人用机器人自己的邮箱 你的发件邮箱@qq.com。
+# 授权码在：QQ邮箱 → 设置 → 账号与安全 → 安全设置 → 生成授权码
+SMTP_USER=你的发件邮箱@qq.com
+SMTP_PASS=这里填16位授权码
+
+# 收件人（管理员）
+ALERT_TO=管理员邮箱@qq.com
+
+# 可选
+# SMTP_HOST=smtp.qq.com
+# SMTP_PORT=465

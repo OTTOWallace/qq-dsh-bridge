@@ -1,0 +1,3743 @@
+#!/usr/bin/env node
+/**
+ * QQ <-> DSH 桥接程序
+ *
+ * 架构：
+ *   QQ 消息 → NapCat (OneBot ws://127.0.0.1:3001)
+ *           → 本程序 (bridge)
+ *           → dsh --profile sdk (JSON-RPC stdio)   ← 两个实例：flash / deepdark
+ *           → DeepSeek agent (带工具)
+ *           → 回复原路返回 → 发回 QQ（普通回复附哔哔啵啵语音；/deepdark 回复只发文字）
+ *
+ * 模型路由：
+ *   群成员白名单用户 @ 机器人 + 普通消息 → flash 实例（deepseek-flash，workspace-write）
+ *   白名单用户发 `/deepdark xxx`          → deep 实例（deepseek-v4-pro + 最高权限 + 中文思考）
+ *
+ * 依赖：Node.js >= 22（内置 WebSocket），dsh CLI 已安装。
+ */
+import { execFile, spawn } from 'node:child_process';
+import { createWriteStream } from 'node:fs';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import crypto from 'node:crypto';
+import { existsSync, readFileSync, writeFileSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync } from 'node:fs';
+import fsp from 'node:fs/promises';
+import readline from 'node:readline';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import path from 'node:path';
+import { buildVoiceWav, buildDashscopeWav, splitForSpeech, writeVoiceFile, sweepVoiceDir } from './voice.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const CONFIG_PATH = path.join(__dirname, 'config.json');
+
+// ---------- 日志 ----------
+// 默认保持人类可读格式（现有 journalctl | grep 习惯不变）；
+// 需要机器解析时设 BRIDGE_LOG_JSON=1，输出单行 JSON。
+const LOG_JSON = process.env.BRIDGE_LOG_JSON === '1';
+const log = (level, ...args) => {
+  const ts = new Date().toISOString().slice(11, 19);
+  if (LOG_JSON) {
+    const msg = args.map((a) => {
+      if (a instanceof Error) return a.stack || a.message;   // 堆栈交给 JSON.stringify 转义，仍是单行
+      if (typeof a === 'string') return a;
+      try { return JSON.stringify(a); } catch { return String(a); }
+    }).join(' ');
+    const line = JSON.stringify({ ts, level, msg });
+    if (level === 'error') console.error(line);
+    else console.log(line);
+    return;
+  }
+  const tag = `[${ts}][${level}]`;
+  if (level === 'error') console.error(tag, ...args);
+  else console.log(tag, ...args);
+};
+
+// ---------- 配置 ----------
+let config;
+try {
+  config = JSON.parse(readFileSync(CONFIG_PATH, 'utf8'));
+} catch (err) {
+  log('error', '读取 config.json 失败:', err.message);
+  process.exit(1);
+}
+
+// 记录"本次运行加载的 config.json 指纹"：doctor.sh 据此判断有没有改了配置却没重启
+try {
+  const cfgText = readFileSync(CONFIG_PATH, 'utf8');
+  const cfgHash = crypto.createHash('sha256').update(cfgText).digest('hex').slice(0, 16);
+  writeFileSync(path.join(__dirname, '.config-applied-hash'), cfgHash, { mode: 0o600 });
+} catch {}
+
+// ---------- 读取 DEEPSEEK_API_KEY ----------
+function resolveApiKey() {
+  if (process.env.DEEPSEEK_API_KEY) return process.env.DEEPSEEK_API_KEY;
+  try {
+    const cred = readFileSync('/root/.dsh/.credentials.yaml', 'utf8');
+    const line = cred.split('\n').map(l => l.trim())
+      .find(l => l.startsWith('DEEPSEEK_API_KEY:'));
+    if (line) return line.split(':').slice(1).join(':').trim();
+  } catch {}
+  return '';
+}
+const API_KEY = resolveApiKey();
+
+// ---------------------------------------------------------------------------
+// Agent 沙箱身份：dsh 子进程降权到专用用户，读不到 /root（凭据、密钥、SSH key）
+// 仅当以 root 运行且该用户存在时生效；否则退回原行为（不降权）。
+// ---------------------------------------------------------------------------
+const AGENT_HOME = '/var/lib/qqagent';
+const AGENT_IDS = (() => {
+  if (typeof process.getuid !== 'function' || process.getuid() !== 0) return {};
+  try {
+    const line = readFileSync('/etc/passwd', 'utf8').split('\n').find((l) => l.startsWith('qqagent:'));
+    if (!line) return {};
+    const f = line.split(':');
+    return { uid: Number(f[2]), gid: Number(f[3]) };
+  } catch {
+    return {};
+  }
+})();
+
+if (!API_KEY) {
+  log('error', '未找到 DEEPSEEK_API_KEY（环境变量或 /root/.dsh/.credentials.yaml）');
+  process.exit(1);
+}
+
+// ---------- 读取 LAOZHANG_API_KEY（老张 API：GPT 生图） ----------
+function resolveImageApiKey() {
+  if (process.env.LAOZHANG_API_KEY) return process.env.LAOZHANG_API_KEY;
+  try {
+    const cred = readFileSync('/root/.dsh/.credentials.yaml', 'utf8');
+    const line = cred.split('\n').map(l => l.trim())
+      .find(l => l.startsWith('LAOZHANG_API_KEY:'));
+    if (line) return line.split(':').slice(1).join(':').trim();
+  } catch {}
+  return (config.imageGen && config.imageGen.apiKey) || '';
+}
+const IMAGE_API_KEY = resolveImageApiKey();
+
+// ---------- 读取 DASHSCOPE_API_KEY（阿里云百炼 / 千问AI平台：Wan 3.0 视频等阿里 API 共用） ----------
+function resolveAliyunApiKey() {
+  for (const name of ['DASHSCOPE_API_KEY', 'ALIYUN_API_KEY']) {
+    if (process.env[name]) return process.env[name].trim();
+    try {
+      const cred = readFileSync('/root/.dsh/.credentials.yaml', 'utf8');
+      const line = cred.split('\n').map(l => l.trim()).find(l => l.startsWith(name + ':'));
+      if (line) return line.split(':').slice(1).join(':').trim().replace(/^["']|["']$/g, '');
+    } catch {}
+  }
+  return (config.videoGen && config.videoGen.apiKey) || '';
+}
+const VIDEO_API_KEY = resolveAliyunApiKey();
+
+// =====================================================================
+// DSH SDK JSON-RPC 客户端（stdio 行分帧）
+// =====================================================================
+class DshClient {
+  constructor({ cwd, provider, model, permissionMode, reasoningEffort, label, asRoot }) {
+    this.cwd = cwd;
+    this.provider = provider;
+    this.model = model;
+    this.permissionMode = permissionMode; // 可选，设置 DSH_PERMISSION_MODE
+    this.reasoningEffort = reasoningEffort; // 可选，推理等级（low/off/high/max）
+    this.label = label || 'dsh';
+    this.asRoot = asRoot === true; // true = 以 root 运行（仅管理员私聊 /deepdark）
+    this.nextId = 1;
+    this.pending = new Map();
+    this.notificationHandlers = [];
+    this.initialized = false;
+    this.child = null;
+  }
+
+  start() {
+    // 沙箱实例跑在 qqagent 下、用独立会话根；root 实例只给管理员私聊 /deepdark 用
+    const sandboxed = !this.asRoot && AGENT_IDS.uid !== undefined;
+    // 降权失败不再静默退回 root：qqagent 用户缺失时 flash 实例直接拒绝启动（可用 allowRootFallback 显式放行）
+    const runningAsRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+    if (runningAsRoot && !this.asRoot && AGENT_IDS.uid === undefined && config.dsh?.allowRootFallback !== true) {
+      throw new Error('qqagent 用户缺失，flash 实例降权失败；为避免以 root 跑群消息，已拒绝启动（如确认安全可设 dsh.allowRootFallback=true）');
+    }
+    // 降权实例只带必要环境变量：整份 process.env 里含老张/阿里等密钥，
+    // 透传等于让 qqagent 用 `env` 就能读到，降权隔离形同虚设。
+    const keepEnv = Array.isArray(config.dsh?.keepEnv) ? config.dsh.keepEnv : [];
+    const ENV_KEEP = /^(PATH|LANG|LC_.*|TZ|TERM|SHELL|USER|LOGNAME|TMPDIR|HOME|DSH_[A-Z0-9_]*|NODE_OPTIONS|HTTP_PROXY|HTTPS_PROXY|NO_PROXY|http_proxy|https_proxy|no_proxy)$/;
+    const pickEnv = (base) => {
+      const out = {};
+      for (const [k, v] of Object.entries(base)) {
+        if (ENV_KEEP.test(k) || keepEnv.includes(k)) out[k] = v;
+      }
+      return out;
+    };
+    const env = sandboxed
+      ? {
+          ...pickEnv(process.env),
+          HOME: AGENT_HOME,
+          DSH_HOME: path.join(AGENT_HOME, '.dsh'),
+          TMPDIR: path.join(AGENT_HOME, 'tmp'),
+          DSH_SESSION_ROOT: path.join(AGENT_HOME, 'sessions'),
+          DEEPSEEK_API_KEY: API_KEY,
+        }
+      : {
+          ...process.env,
+          HOME: '/root',
+          DSH_HOME: '/root/.dsh',
+          DSH_SESSION_ROOT: '/root/.dsh-sdk-sessions',
+          DEEPSEEK_API_KEY: API_KEY,
+        };
+    delete env.DSH_SESSION_ID;
+    if (this.permissionMode) env.DSH_PERMISSION_MODE = this.permissionMode;
+    // 堆上限：本机只有 1.7G 内存，单个 dsh 实例失控会拖垮整机（zram 打满→全局卡死）
+    const heapMb = Number(process.env.DSH_SDK_MAX_OLD_SPACE_MB || 512);
+    env.NODE_OPTIONS = `${env.NODE_OPTIONS ? env.NODE_OPTIONS + ' ' : ''}--max-old-space-size=${heapMb}`;
+
+    this.child = spawn('dsh', ['--profile', 'sdk'], {
+      cwd: this.cwd,
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      ...(sandboxed ? AGENT_IDS : {}),
+    });
+
+    const rl = readline.createInterface({ input: this.child.stdout });
+    rl.on('line', (line) => this._handleLine(line));
+
+    this.child.stderr.on('data', (d) => {
+      const s = d.toString().trim();
+      if (s) log('debug', `[${this.label} stderr]`, s.slice(0, 200));
+    });
+
+    this.child.on('exit', (code, signal) => {
+      log('warn', `dsh sdk (${this.label}) 进程退出 code=${code} signal=${signal}`);
+      for (const [, p] of this.pending) p.reject(new Error('dsh 进程退出'));
+      this.pending.clear();
+      this.initialized = false;
+      this._onExit && this._onExit(this.label, code, signal);
+    });
+
+    this.child.on('error', (err) => {
+      log('error', `启动 dsh sdk (${this.label}) 失败:`, err.message);
+    });
+  }
+
+  _handleLine(line) {
+    let msg;
+    try { msg = JSON.parse(line); } catch { return; }
+    if (msg.id !== undefined && msg.method !== undefined) return; // 服务器请求
+    if (msg.id !== undefined) {
+      const p = this.pending.get(msg.id);
+      if (!p) return;
+      this.pending.delete(msg.id);
+      if (msg.error) p.reject(new Error(JSON.stringify(msg.error)));
+      else p.resolve(msg.result);
+      return;
+    }
+    if (msg.method !== undefined) {
+      for (const h of this.notificationHandlers) {
+        try { h(msg.method, msg.params); } catch (err) {
+          log('error', '通知处理器异常:', err.message);
+        }
+      }
+    }
+  }
+
+  _send(method, params, timeoutMs = 180000) {
+    const id = this.nextId++;
+    const frame = JSON.stringify({ jsonrpc: '2.0', id, method, params });
+    this.child.stdin.write(frame + '\n');
+    return new Promise((resolve, reject) => {
+      // 没有超时会永久挂起（DSH 卡住时 initialize 永远不返回，桥接就一直"启动中"）
+      const timer = setTimeout(() => {
+        if (this.pending.delete(id)) {
+          const err = new Error(`DSH ${method} 超时（${timeoutMs}ms 无响应）`);
+          err.timeout = true;
+          reject(err);
+        }
+      }, timeoutMs);
+      if (timer.unref) timer.unref();
+      this.pending.set(id, {
+        resolve: (v) => { clearTimeout(timer); resolve(v); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
+      });
+    });
+  }
+
+  onNotification(handler) { this.notificationHandlers.push(handler); }
+  onExit(handler) { this._onExit = handler; }
+
+  async initialize() {
+    const params = {
+      cwd: this.cwd,
+      provider: this.provider,
+      model: this.model,
+    };
+    if (this.reasoningEffort) params.reasoningEffort = this.reasoningEffort;
+    const result = await this._send('initialize', params);
+    this.initialized = true;
+    return result;
+  }
+
+  prompt(sessionId, contentBlocks) {
+    return this._send('session/prompt', {
+      sessionId,
+      contentBlocks,
+    }, 30 * 60 * 1000).catch(async (err) => {
+      if (err.timeout) {
+        // 超时说明 DSH 侧可能真的卡住了：这一轮不会再有 idle，标 fatal 让上层重启自愈
+        err.fatal = true;
+        throw err;
+      }
+      // 会话在上一次进程运行中已持久化到磁盘。进程重启后 session/prompt 的
+      // 自动创建会与磁盘上已存在的同名会话冲突（"session ... already exists"），
+      // 此时先恢复该会话，再重试一次 prompt。
+      if (/already exists/.test(err.message)) {
+        await this._send('session/resume', { sessionId });
+        return this._send('session/prompt', {
+          sessionId,
+          contentBlocks,
+        }, 30 * 60 * 1000);   // 与首次 prompt 保持一致：恢复重试也要给足 30 分钟
+      }
+      throw err;
+    });
+  }
+
+  // 按需启动：deep-root 实例只在第一次私聊 /deepdark 时才拉起，省常驻内存
+  async ensureStarted() {
+    if (this.initialized) return;
+    if (!this._starting) {
+      this._starting = (async () => {
+        if (!this.child) this.start();
+        await this.initialize();
+        log('info', `${this.label} 实例按需启动完成`);
+      })().finally(() => { this._starting = null; });
+    }
+    return this._starting;
+  }
+
+  shutdown() {
+    if (this.child && !this.child.killed) {
+      this._send('shutdown', undefined).catch(() => {});
+      setTimeout(() => this.child.kill(), 3000);
+    }
+  }
+}
+
+// =====================================================================
+// OneBot 客户端
+// =====================================================================
+class OneBotClient {
+  constructor(wsUrl) {
+    this.wsUrl = wsUrl;
+    this.ws = null;
+    this.messageHandler = null;
+    this.selfId = null;
+    this.lastAck = 0;      // 最近一次收到 OneBot 任意消息的时间戳
+    this.heartbeat = null; // 心跳定时器
+  }
+
+  connect() {
+    // 心跳必须与 ws 解耦：OneBot/QQ 掉线时 ws 连不上，若心跳也停，watchdog 会
+    // 判定"事件循环卡死"并每 5 分钟杀一次桥接（2026-12-07 事故的放大器）。
+    this._startHeartbeat();
+    this.ws = new WebSocket(this.wsUrl);
+    this.ws.onopen = () => {
+      log('info', 'OneBot WebSocket 已连接', this.wsUrl);
+      this.lastAck = Date.now();
+      this.reconnectFailures = 0;
+      this.closeCount = 0;
+      try { if (existsSync(ONEBOT_DOWN_FILE)) { unlinkSync(ONEBOT_DOWN_FILE); log('info', 'OneBot 恢复连接，清除 .onebot-down'); } } catch {}
+      // 主动获取机器人自身 QQ 号，避免 lifecycle 事件丢失导致 @ 判定失效
+      this.ws.send(JSON.stringify({ action: 'get_login_info', params: {} }));
+    };
+    this.ws.onmessage = (e) => {
+      this.lastAck = Date.now(); // 收到任何消息都视为连接存活
+      let data;
+      try { data = JSON.parse(e.data); } catch { return; }
+      if (data.post_type === 'meta_event' && data.meta_event_type === 'lifecycle') {
+        this.selfId = data.self_id;
+        log('info', 'OneBot 已就绪, self_id =', this.selfId);
+        return;
+      }
+      if (data.status !== undefined && data.data?.user_id) {
+        // 心跳日志降噪：每 30s 一次 get_login_info 只打 debug，info 每 20 次（约 10 分钟）打一次
+        const changed = this.selfId !== data.data.user_id;
+        this.selfId = data.data.user_id;
+        this._hbCount = (this._hbCount || 0) + 1;
+        if (changed) log('info', 'OneBot get_login_info, self_id =', this.selfId);
+        else if (this._hbCount % 20 === 1) log('info', `OneBot 心跳正常 (self_id=${this.selfId})`);
+        return;
+      }
+      if (data.post_type === 'message' && this.messageHandler) {
+        Promise.resolve(this.messageHandler(data)).catch((err) => {
+          log('error', '消息处理异常:', err.message);
+        });
+      }
+    };
+    this.ws.onclose = () => {
+      // 不要停心跳：断线期间正是需要心跳继续更新，否则 watchdog 判定"卡死"并每 5 分钟杀一次。
+      // 重连用指数退避（3s→6s→…→60s），日志每 10 次一条：
+      // 实测 QQ 掉线时固定 3 秒重连 + 每次都打日志，一小时能刷 1100+ 条。
+      this.closeCount = (this.closeCount || 0) + 1;
+      const base = Number(config.onebot?.reconnectDelayMs) || 3000;
+      const delay = Math.min(60000, base * Math.pow(2, Math.min(this.closeCount - 1, 5)));
+      if (this.closeCount % 10 === 1) {
+        log('warn', `OneBot WebSocket 断开（第 ${this.closeCount} 次），${Math.round(delay / 1000)}s 后重连；持续断线请查 NapCat 与 QQ 登录状态`);
+      }
+      setTimeout(() => this.connect(), delay);
+    };
+    this.ws.onerror = (e) => {
+      this.reconnectFailures = (this.reconnectFailures || 0) + 1;
+      if (this.reconnectFailures % 20 === 1) log('error', 'OneBot WebSocket 错误:', e.message || e);
+    };
+  }
+
+  // 心跳看门狗：每 30s 主动 ping 一次 get_login_info，超过 75s 无任何回应判定假死并强制重连
+  _startHeartbeat() {
+    if (this.heartbeat) return;   // 常驻：重连不得重置 30s 计时器，否则掉线期间心跳永不写、watchdog 误杀
+    this.heartbeat = setInterval(() => {
+      // 事件循环存活标记：卡死（内存/swap 打满）时这里不再更新，外部看门狗据此重启进程
+      fsp.writeFile('/root/qq-dsh-bridge/.heartbeat', String(Date.now())).catch(() => {});
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        this.reconnectFailures = (this.reconnectFailures || 0) + 1;
+        if (this.reconnectFailures % 10 === 1) {
+          log('warn', `OneBot 持续不可达（第 ${this.reconnectFailures} 次心跳检出）：检查 NapCat 与 QQ 登录状态（扫码登录会中断 ws）`);
+        }
+        // 落一个标记文件：超过 10 分钟不可达就写时间戳，由 watchdog.sh 发带外邮件（桥接自己发不出消息）
+        if (this.reconnectFailures >= 20) {
+          try {
+            if (!existsSync(ONEBOT_DOWN_FILE)) {
+              writeFileSync(ONEBOT_DOWN_FILE, String(Date.now()), { mode: 0o600 });
+              log('error', 'OneBot 已持续不可达 10 分钟，写入 .onebot-down（watchdog 会发告警邮件）');
+            }
+          } catch {}
+        }
+        this._forceReconnect();
+        return;
+      }
+      if (Date.now() - this.lastAck > 75000) {
+        log('warn', 'OneBot 心跳超时（无响应），强制重连');
+        this._forceReconnect();
+        return;
+      }
+      try { this.ws.send(JSON.stringify({ action: 'get_login_info', params: {} })); } catch {}
+    }, 30000);
+  }
+
+  _stopHeartbeat() {
+    if (this.heartbeat) { clearInterval(this.heartbeat); this.heartbeat = null; }
+  }
+
+  _forceReconnect() {
+    const old = this.ws;
+    this.ws = null;
+    if (old) {
+      // 四个回调都要断：只清 onclose/onerror 时旧 socket 仍会通过 onmessage 重复投递
+      old.onopen = null;
+      old.onmessage = null;
+      old.onclose = null;
+      old.onerror = null;
+      try { old.close(); } catch {}
+    }
+    this.connect();
+  }
+
+  onMessage(handler) { this.messageHandler = handler; }
+
+  sendGroupMsg(groupId, text) {
+    this._sendAction('send_group_msg', { group_id: groupId, message: text });
+  }
+  sendPrivateMsg(userId, text) {
+    this._sendAction('send_private_msg', { user_id: userId, message: text });
+  }
+  sendGroupSegments(groupId, segments) {
+    this._sendAction('send_group_msg', { group_id: groupId, message: segments });
+  }
+  sendPrivateSegments(userId, segments) {
+    this._sendAction('send_private_msg', { user_id: userId, message: segments });
+  }
+
+  _sendAction(action, params) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      log('warn', 'OneBot 未连接，无法发送', action);
+      return;
+    }
+    this.ws.send(JSON.stringify({ action, params }));
+  }
+}
+
+// =====================================================================
+// CQ code 工具
+// =====================================================================
+function extractPlainText(cqMessage) {
+  if (Array.isArray(cqMessage)) {
+    return cqMessage
+      .filter(seg => seg.type === 'text')
+      .map(seg => seg.data?.text || '')
+      .join('')
+      .trim();
+  }
+  if (typeof cqMessage !== 'string') return '';
+  return cqMessage.replace(/\[CQ:[^\]]*\]/g, '').trim();
+}
+
+function isAtBot(cqMessage, selfId) {
+  if (!selfId) return false;
+  // 严格判定：仅当消息中存在 @ 机器人本人（qq === selfId）的 at 段才触发
+  if (Array.isArray(cqMessage)) {
+    return cqMessage.some(
+      (seg) => seg.type === 'at' && String(seg.data?.qq) === String(selfId)
+    );
+  }
+  return String(cqMessage).includes(`[CQ:at,qq=${selfId}]`);
+}
+
+// ---------- 图片 / 内容块工具 ----------
+function messageHasImage(cqMessage) {
+  if (Array.isArray(cqMessage)) return cqMessage.some((seg) => seg.type === 'image');
+  if (typeof cqMessage === 'string') return /\[CQ:image,/.test(cqMessage);
+  return false;
+}
+
+function parseCqParams(s) {
+  const out = {};
+  for (const part of s.split(',')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    let v = part.slice(idx + 1).trim();
+    try { v = decodeURIComponent(v); } catch {}
+    out[k] = v;
+  }
+  return out;
+}
+
+// 通过魔数判断图片 MIME（仅返回 DSH SDK 支持的四种）
+function detectImageMime(buf) {
+  if (!buf || buf.length < 3) return null;
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+  if (buf.length >= 6 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) return 'image/gif';
+  if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  return null;
+}
+
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 单张图片 10MB 上限
+
+async function downloadImage(url) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      redirect: 'follow',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'Referer': 'https://qzone.qq.com/',
+      },
+    });
+    if (!res.ok) return null;
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length === 0 || buf.length > MAX_IMAGE_BYTES) return null;
+    return buf;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// 把一段 CQ image 数据解析成 SDK 图片块（base64 + mimeType）
+async function resolveImageBlock(data) {
+  if (!data) return null;
+  // 1) 直接给了 base64
+  if (typeof data.base64 === 'string' && data.base64) {
+    const buf = Buffer.from(data.base64, 'base64');
+    const mime = detectImageMime(buf);
+    if (!mime) return null;
+    return { type: 'image', data: buf.toString('base64'), mimeType: mime };
+  }
+  // 2) 本地文件（data.file 或 data.url 为绝对路径时直接读）
+  const localPath = (typeof data.file === 'string' && data.file.startsWith('/') && data.file)
+    || (typeof data.url === 'string' && data.url.startsWith('/') && data.url);
+  if (localPath && existsSync(localPath)) {
+    try {
+      const buf = readFileSync(localPath);
+      const mime = detectImageMime(buf);
+      if (mime) return { type: 'image', data: buf.toString('base64'), mimeType: mime };
+    } catch {}
+  }
+  // 3) 下载远程 url
+  if (typeof data.url === 'string' && data.url && !data.url.startsWith('/')) {
+    const buf = await downloadImage(data.url);
+    if (buf) {
+      const mime = detectImageMime(buf);
+      if (mime) return { type: 'image', data: buf.toString('base64'), mimeType: mime };
+      log('warn', '图片下载成功但格式不支持，已跳过');
+    } else {
+      log('warn', `图片下载失败，已跳过: ${data.url.slice(0, 80)}`);
+    }
+  }
+  return null;
+}
+
+// 从 CQ 消息提取有序内容块（文本 + 图片）
+async function extractContentBlocks(cqMessage) {
+  const blocks = [];
+  const pushImage = async (data) => {
+    const img = await resolveImageBlock(data);
+    blocks.push(img || { type: 'text', text: '[图片]' });
+  };
+
+  if (Array.isArray(cqMessage)) {
+    for (const seg of cqMessage) {
+      if (seg.type === 'text' && seg.data?.text) blocks.push({ type: 'text', text: seg.data.text });
+      else if (seg.type === 'image') await pushImage(seg.data);
+      else if (seg.type === 'json' || seg.type === 'xml') {
+        const t = cardToText(seg);
+        if (t) blocks.push({ type: 'text', text: t });
+      }
+    }
+  } else if (typeof cqMessage === 'string') {
+    const re = /\[CQ:([^,\]]+),([^\]]*)\]/g;
+    let last = 0, m;
+    while ((m = re.exec(cqMessage))) {
+      if (m.index > last) {
+        const t = cqMessage.slice(last, m.index);
+        if (t.trim()) blocks.push({ type: 'text', text: t });
+      }
+      if (m[1].trim() === 'image') await pushImage(parseCqParams(m[2]));
+      last = m.index + m[0].length;
+    }
+    if (last < cqMessage.length) {
+      const t = cqMessage.slice(last);
+      if (t.trim()) blocks.push({ type: 'text', text: t });
+    }
+  }
+  return blocks;
+}
+
+// 从首个文本块剥掉 /deepdark 触发词（仅触发词路径调用）
+function stripTriggerFromBlocks(blocks, trigger) {
+  const out = [];
+  let stripped = false;
+  for (const b of blocks) {
+    if (!stripped && b.type === 'text') {
+      stripped = true;
+      if (b.text.startsWith(trigger)) {
+        const t = b.text.slice(trigger.length).replace(/^\s+/, '');
+        if (t) out.push({ type: 'text', text: t });
+        continue;
+      }
+    }
+    out.push(b);
+  }
+  return out;
+}
+
+function contentBlocksPreview(blocks) {
+  return blocks
+    .map((b) => (b.type === 'image' ? '[图片]' : b.text))
+    .join(' ')
+    .slice(0, 60);
+}
+
+// =====================================================================
+// B站视频下载（官方 API + buvid 风控 cookie + CDN 直链，无需登录）
+// =====================================================================
+const BILI_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+const BILI_HEADERS = { 'User-Agent': BILI_UA, 'Referer': 'https://www.bilibili.com/' };
+const BILI_URL_RE = /(?:https?:\/\/(?:www\.|m\.)?bilibili\.com\/(?:video\/(BV[0-9A-Za-z]{10}|av\d+)|bangumi\/play\/(?:ep|ss)\d+)|https?:\/\/(?:b23\.tv|bili2233\.cn|bili22\.cn)\/[0-9A-Za-z]+|\bBV[0-9A-Za-z]{10}\b|\bav\d+\b)/i;
+
+let buvidCookies = '';
+let buvidCookiesAt = 0;
+
+function biliConfig() {
+  const c = config.bilibili || {};
+  // groupIds: null/未配置 = 所有白名单群都响应；数组 = 只响应这些群号的 B站视频
+  let groupIds = null;
+  if (Array.isArray(c.groupIds)) {
+    groupIds = c.groupIds.map((x) => Number(x)).filter((x) => Number.isFinite(x));
+  }
+  return {
+    enabled: c.enabled !== false,
+    requireAt: c.requireAt === true,
+    groupIds,
+    privateEnabled: c.privateEnabled === true, // 私聊是否也自动回视频（默认关：只认群）
+    cookie: typeof c.cookie === 'string' ? c.cookie.trim() : '', // 可选登录态：SESSDATA=xxx（未登录最高 720P）
+    downloadDir: c.downloadDir || '/root/qq-dsh-bridge/downloads',
+    quality: c.quality || 64,
+    maxSizeMb: c.maxSizeMb || 80,
+    downloadTimeoutMs: c.downloadTimeoutMs || 600000,
+    // 卡片与"下载意图"的配对窗口（前后各 N 秒）
+    intentWindowMs: Number(c.intentWindowMs) > 0 ? Number(c.intentWindowMs) : 60000,
+    // 同一会话两次自动发视频的最小间隔（防误触发连发大文件）
+    sendCooldownMs: Number(c.sendCooldownMs) >= 0 ? Number(c.sendCooldownMs) : 60000,
+  };
+}
+
+// 当前会话是否在 B站自动回视频的生效范围内
+function biliScopeAllowed(event) {
+  const cfg = biliConfig();
+  if (event.message_type === 'group') {
+    if (!cfg.groupIds) return true;
+    return cfg.groupIds.includes(Number(event.group_id));
+  }
+  return cfg.privateEnabled === true;
+}
+
+// ---------- B站卡片 × 下载意图（前后 60s 窗口）----------
+// 设计原则（四家模型一致意见）：宁可不动，也不要猜。
+// 弱意向（"我要/来一份/保存"）必须与视频语义或指代同现才算；否定、方法疑问、过去时、非视频客体一律排除。
+const BILI_INTENT_RE = {
+  strong: /(下载|下下来|下一下|下掉|扒下来|弄下来|存下来|整下来|搞下来|拉下来|拖下来|提取|解析|抓下来|搬运|搬一下|搬过来|转成视频|转成文件|弄个本地|搞个本地|弄份本地|下个本地|本地版|离线看|离线版|\bdl\b|download)/i,
+  // "下好发群里""下完传我"：只有后接交付动作才算（避免"下个月""下好没"误伤）
+  strongCtx: /下(好|完)(?=\s*(发|给|传|丢|甩|扔|放))/,
+  weak: /(保存|缓存|转存|收藏|留个档|备份|发我|发给我|发群里|发群里一份|传我|传上来|丢群里|甩群里|扔群里|放群里|来一份|给我也来|求|蹲|直接发|发视频|发个视频|发一下|发出来)/,
+  obj: /(视频|原片|原视频|片子|b站|bilibili|mp4|本体|完整版|无水印|离线|资源)/i,
+  deixis: /(这个|这条|这视频|它|刚才那个|上面那个|楼上那个|这条视频)/,
+  neg: /(别|不要|不用|甭|算了|没必要|千万别|禁止)/,
+  // 问方法 / 描述故障
+  howto: /((怎么|如何|在哪|用什么|哪个软件|推荐).{0,8}(下载|保存|扒|转存|缓存))|((下载|保存|扒|转存|缓存).{0,6}(不了|不动|不下来|失败|慢|速度|教程|链接))/,
+  // 过去时 / 已完成 / 第三方转述
+  past: /(已经|早就|之前|刚才|昨天|上次|我下过|下过了|下载好了|存好了|发过了)/,
+  // 非视频客体（一票否决）
+  other: /(外卖|奶茶|饭|红包|定位|截图|照片|表情包|文档|pdf|表格|代码|软件|app|游戏|安装包|音乐|音频|歌|二维码|草稿|设置)/i,
+  // 评价/情绪：'值得收藏''值得下载'是在夸，不是在要
+  praise: /(值得|确实|真的很|太好|牛|绝了|好评)/,
+};
+
+/** 判断一句话是不是"把这个视频给我弄下来"的意图。返回 {ok, strength, why} */
+function isBiliDownloadIntent(raw) {
+  const t = String(raw || '')
+    .replace(/https?:\/\/\S+/g, ' ')
+    .replace(/\[CQ:[^\]]*\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!t || t.length > 120) return { ok: false, why: 'empty-or-too-long' };
+  const hasStrong = BILI_INTENT_RE.strong.test(t) || BILI_INTENT_RE.strongCtx.test(t);
+  const hasWeak = BILI_INTENT_RE.weak.test(t);
+  if (!hasStrong && !hasWeak) return { ok: false, why: 'no-action' };
+  // "别光发链接，把视频发群里" 这类否定转折要放行
+  // "别光发链接，把视频发群里" 是明确的请求，不能按否定句毙掉
+  const negButRequest = /(别|不要|不用)(光|只)?(发|给)?(链接|卡片)/.test(t) && (hasStrong || hasWeak);
+  if (BILI_INTENT_RE.neg.test(t) && !negButRequest) return { ok: false, why: 'negated' };
+  if (BILI_INTENT_RE.past.test(t)) return { ok: false, why: 'past' };
+  if (BILI_INTENT_RE.praise.test(t) && !/(帮我|给我|发我|发群)/.test(t)) return { ok: false, why: 'praise' };
+  if (BILI_INTENT_RE.howto.test(t)) return { ok: false, why: 'howto-or-fault' };
+  const hasObj = BILI_INTENT_RE.obj.test(t);
+  const hasDeixis = BILI_INTENT_RE.deixis.test(t);
+  if (BILI_INTENT_RE.other.test(t) && !hasObj) return { ok: false, why: 'non-video-object' };
+  // 强动作：带指代/宾语，或只是短句（"下一下"/"来一个"）
+  if (hasStrong && (hasObj || hasDeixis || t.length <= 14)) return { ok: true, strength: 'strong' };
+  // 弱动作：必须带视频语义或指代
+  if (hasWeak && (hasObj || hasDeixis)) return { ok: true, strength: 'weak' };
+  return { ok: false, why: 'ambiguous' };
+}
+
+// 每个会话（群 / 私聊）的窗口状态：{ card?: {url,at,sender}, intent?: {at,text,sender} }
+const biliPending = new Map();
+const biliSentUrls = new Map();     // url -> 时间戳（30 分钟内不重复发）
+const biliLastSendAt = new Map();   // key -> 时间戳（会话级发送冷却）
+const biliInflight = new Set();     // 正在下载的 BV 号，防并发重复
+
+/** 去重键：优先用 BV/av 号，b23 短链与完整链指向同一视频时也能识别 */
+function biliVideoKey(url) {
+  const m = String(url || '').match(/(BV[0-9A-Za-z]{10}|av\d+)/i);
+  return m ? m[1].toUpperCase() : String(url || '').split('?')[0];
+}
+
+function biliKeyOf(event) {
+  return event.message_type === 'group' ? `g${event.group_id}` : `p${event.user_id}`;
+}
+
+function biliPrune(key, windowMs) {
+  const st = biliPending.get(key);
+  if (!st) return null;
+  const now = Date.now();
+  if (st.card && now - st.card.at > windowMs) delete st.card;
+  if (st.intent && now - st.intent.at > windowMs) delete st.intent;
+  if (!st.card && !st.intent) { biliPending.delete(key); return null; }
+  biliPending.set(key, st);
+  return st;
+}
+
+/** 真正触发下载：会话冷却 + 同 URL 30 分钟去重，避免误触发后连发大文件 */
+function triggerBiliDownload(event, url, reason) {
+  const cfg = biliConfig();
+  const key = biliKeyOf(event);
+  const vkey = biliVideoKey(url);
+  const now = Date.now();
+  if (biliInflight.has(vkey)) {
+    log('info', `B站视频正在下载中，忽略重复触发（${reason}）: ${url}`);
+    return false;
+  }
+  const lastSend = biliLastSendAt.get(key) || 0;
+  if (cfg.sendCooldownMs > 0 && now - lastSend < cfg.sendCooldownMs) {
+    const wait = Math.ceil((cfg.sendCooldownMs - (now - lastSend)) / 1000);
+    log('info', `B站视频触发被冷却拦下（${reason}），还需等 ${wait}s: ${url}`);
+    return false;
+  }
+  const sentAt = biliSentUrls.get(vkey) || 0;
+  if (now - sentAt < 30 * 60 * 1000) {
+    log('info', `B站视频 30 分钟内已发过，跳过（${reason}）: ${url}`);
+    return false;
+  }
+  biliInflight.add(vkey);
+  log('info', `B站视频开始下载（${reason}）: ${url}`);
+  // 冷却/去重只在"真的发出去"之后记账：下载失败不该把后面的正常请求挡住
+  handleBilibiliShare(event, url)
+    .then((sent) => {
+      if (sent) {
+        biliLastSendAt.set(key, Date.now());
+        biliSentUrls.set(vkey, Date.now());
+      } else {
+        log('warn', `B站视频未成功发出，不占用冷却与去重额度（${reason}）: ${url}`);
+      }
+    })
+    .catch((err) => log('error', 'B站处理异常:', err.message))
+    .finally(() => biliInflight.delete(vkey));
+  return true;
+}
+
+// 获取 bilibili 风控所需的 buvid3/buvid4 cookie（12 小时缓存）
+async function getBuvidCookies() {
+  if (buvidCookies && Date.now() - buvidCookiesAt < 12 * 3600 * 1000) return buvidCookies;
+  try {
+    const res = await fetch('https://api.bilibili.com/x/frontend/finger/spi', { headers: BILI_HEADERS });
+    const j = await res.json();
+    const b3 = j?.data?.b_3, b4 = j?.data?.b_4;
+    if (b3 && b4) {
+      buvidCookies = `buvid3=${b3}; buvid4=${b4}`;
+      buvidCookiesAt = Date.now();
+    }
+  } catch (err) {
+    log('warn', '获取 buvid cookie 失败:', err.message);
+  }
+  return buvidCookies;
+}
+
+// 组装请求 Cookie：buvid3/buvid4（风控必需）+ 可选登录态 SESSDATA（登录后才有 1080P）
+async function getBiliCookieHeader() {
+  const base = await getBuvidCookies();
+  const extra = biliConfig().cookie;
+  if (!extra) return base;
+  return base ? `${base}; ${extra}` : extra;
+}
+
+const BILI_QN_NAME = { 6: '240P', 16: '360P', 32: '480P', 64: '720P', 74: '720P60', 80: '1080P', 112: '1080P+', 116: '1080P60', 120: '4K', 125: 'HDR', 126: '杜比' };
+
+// 递归在 JSON 值里找 B站链接/BV 号（小程序卡片/分享卡片的字段不固定）
+function findBilibiliInValue(v) {
+  if (typeof v === 'string') {
+    const m = v.match(BILI_URL_RE);
+    return m ? m[0] : null;
+  }
+  if (Array.isArray(v)) {
+    for (const x of v) { const r = findBilibiliInValue(x); if (r) return r; }
+  } else if (v && typeof v === 'object') {
+    for (const x of Object.values(v)) { const r = findBilibiliInValue(x); if (r) return r; }
+  }
+  return null;
+}
+
+// 把 JSON/XML 卡片消息（B站视频卡片、小程序等）转成可读文本
+function cardToText(seg) {
+  const raw = seg?.data?.data;
+  if (!raw || typeof raw !== 'string') return null;
+  const s = raw.trim();
+  let url = null;
+  let title = null;
+  if (s.startsWith('{')) {
+    try {
+      const obj = JSON.parse(s);
+      url = findBilibiliInValue(obj);
+      const found = { title: null, desc: null, prompt: null };
+      const walk = (v) => {
+        if (Array.isArray(v)) { v.forEach(walk); return; }
+        if (v && typeof v === 'object') {
+          for (const k of ['title', 'desc', 'prompt', 'summary']) {
+            const val = v[k];
+            if (!found[k] && typeof val === 'string' && val.trim() && val.trim().length < 120 && !/^https?:/i.test(val.trim())) found[k] = val.trim();
+          }
+          Object.values(v).forEach(walk);
+        }
+      };
+      walk(obj);
+      title = found.title || found.desc || found.prompt || null;
+    } catch {}
+  } else {
+    const m = s.match(/https?:\/\/[^\s"'<>]+/i);
+    if (m) url = m[0];
+  }
+  if (!url && !title) return null;
+  const lines = [url && /bilibili|b23\.tv|bili2233\.cn|bili22\.cn/i.test(url) ? '【B站视频卡片】' : '【卡片消息】'];
+  if (title) lines.push('标题：' + title);
+  if (url) lines.push('链接：' + url);
+  return lines.join('\n');
+}
+
+function extractCardText(cqMessage) {
+  if (!Array.isArray(cqMessage)) return null;
+  const out = [];
+  for (const seg of cqMessage) {
+    if (seg.type === 'json' || seg.type === 'xml') {
+      const t = cardToText(seg);
+      if (t) out.push(t);
+    }
+  }
+  return out.length ? out.join('\n') : null;
+}
+
+// 从 CQ 消息提取 B站链接（文本 / share 链接分享 / lightapp 小程序卡片，后者以 json 段上报）
+function extractBilibiliUrl(cqMessage) {
+  const parts = [];
+  if (Array.isArray(cqMessage)) {
+    for (const seg of cqMessage) {
+      if (seg.type === 'text' && seg.data?.text) parts.push(seg.data.text);
+      else if (seg.type === 'json' && seg.data?.data) {
+        parts.push(seg.data.data);
+      }
+    }
+  } else if (typeof cqMessage === 'string') {
+    parts.push(cqMessage);
+  }
+  for (const p of parts) {
+    const direct = p.match(BILI_URL_RE);
+    if (direct) return direct[0];
+    if (p.trim().startsWith('{')) {
+      try {
+        const r = findBilibiliInValue(JSON.parse(p));
+        if (r) return r;
+      } catch {}
+    }
+  }
+  return null;
+}
+
+function normalizeBilibiliId(raw) {
+  const bv = raw.match(/BV[0-9A-Za-z]{10}/i);
+  // 注意：BV 号区分大小写，绝不能 toUpperCase
+  if (bv) return { bvid: bv[0] };
+  const av = raw.match(/av(\d+)/i);
+  if (av) return { aid: av[1] };
+  return null;
+}
+
+// B站短链先跟随跳转拿到最终地址（b23.tv / bili2233.cn / bili22.cn 都是官方短链域名）
+async function resolveBiliUrl(rawUrl) {
+  if (!/(?:b23\.tv|bili2233\.cn|bili22\.cn)\//i.test(rawUrl)) return rawUrl;
+  try {
+    const res = await fetch(rawUrl, { redirect: 'follow', headers: BILI_HEADERS });
+    const finalUrl = res.url || rawUrl;
+    if (/BV[0-9A-Za-z]{10}|av\d+/i.test(finalUrl)) return finalUrl;
+    const body = await res.text();
+    const m = body.match(/https?:\/\/[^\s"'<>]*bilibili\.com\/[^\s"'<>]*/i) || body.match(/BV[0-9A-Za-z]{10}|av\d+/i);
+    if (m) return m[0];
+  } catch (err) {
+    log('warn', 'b23.tv 短链解析失败:', err.message);
+  }
+  return rawUrl;
+}
+
+function runFfmpeg(args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    let errBuf = '';
+    child.stderr.on('data', (d) => { errBuf += d.toString(); });
+    child.on('error', reject);
+    child.on('exit', (code) => code === 0 ? resolve() : reject(new Error('ffmpeg 失败: ' + errBuf.slice(-300))));
+  });
+}
+
+async function downloadBilibiliVideo(rawUrl) {
+  const url = await resolveBiliUrl(rawUrl);
+  const id = normalizeBilibiliId(url);
+  if (!id) throw new Error('无法识别的B站视频地址');
+  const cookies = await getBiliCookieHeader();
+  const vidParam = id.bvid ? `bvid=${id.bvid}` : `aid=${id.aid}`;
+
+  // 1) 视频信息（cid / 标题）
+  const viewRes = await fetch(`https://api.bilibili.com/x/web-interface/view?${vidParam}`, {
+    headers: { ...BILI_HEADERS, Cookie: cookies },
+  });
+  const view = await viewRes.json().catch(() => ({}));
+  if (view.code !== 0 || !view.data?.cid) throw new Error(`获取视频信息失败 code=${view.code} ${view.message || ''}`);
+  const { cid, title } = view.data;
+
+  // 2) 单文件 MP4 流（fnval=0 返回 durl，无需合并音视频）
+  const playRes = await fetch(`https://api.bilibili.com/x/player/playurl?${vidParam}&cid=${cid}&fnval=0&qn=${biliConfig().quality}`, {
+    headers: { ...BILI_HEADERS, Cookie: cookies, Referer: `https://www.bilibili.com/video/${id.bvid || ('av' + id.aid)}` },
+  });
+  const play = await playRes.json().catch(() => ({}));
+  if (play.code !== 0 || !play.data?.durl?.length) throw new Error(`获取视频流失败 code=${play.code} ${play.message || ''}`);
+  const streamUrl = play.data.durl[0].url;
+  const format = play.data.format || 'mp4';
+  // 实际清晰度（B站会按账号权限降级：未登录最高 720P）
+  const actualQn = Number(play.data.quality || 0);
+  const qualityName = BILI_QN_NAME[actualQn] || `qn${actualQn}`;
+  const wantQn = biliConfig().quality;
+  if (actualQn && actualQn < wantQn) {
+    log('warn', `B站清晰度 ${qualityName}（请求 ${BILI_QN_NAME[wantQn] || 'qn' + wantQn}）：未登录最高 720P，配 bilibili.cookie=SESSDATA=... 才能拿 1080P`);
+  } else {
+    log('info', `B站清晰度 ${qualityName}`);
+  }
+
+  // 3) 下载到本地
+  const dir = path.join(biliConfig().downloadDir, String(Date.now()));
+  await fsp.mkdir(dir, { recursive: true });
+  const urlExt = ((streamUrl.match(/\.([a-z0-9]+)(?:\?|$)/i) || [])[1] || '').toLowerCase();
+  const rawPath = path.join(dir, `video.${urlExt || 'mp4'}`);
+  // 流式落盘：整片 arrayBuffer 会把 300MB 视频全塞进内存（并发两条就能打爆进程），
+  // 改为边下边写，超时与大小上限在下载途中就中断。
+  const dlTimeoutMs = Number(biliConfig().downloadTimeoutMs) > 0 ? Number(biliConfig().downloadTimeoutMs) : 600000;
+  const maxBytes = Math.max(1, Number(biliConfig().maxSizeMb) || 300) * 1024 * 1024;
+  const dlCtrl = new AbortController();
+  const dlTimer = setTimeout(() => { try { dlCtrl.abort(new Error('下载超时')); } catch {} }, dlTimeoutMs);
+  let received = 0;
+  try {
+    const dl = await fetch(streamUrl, {
+      headers: { ...BILI_HEADERS, Referer: 'https://www.bilibili.com/' },
+      signal: dlCtrl.signal,
+    });
+    if (!dl.ok) throw new Error(`下载失败 HTTP ${dl.status}`);
+    const guard = new Transform({
+      transform(chunk, _enc, cb) {
+        received += chunk.length;
+        if (received > maxBytes) return cb(new Error(`视频超过大小上限 ${Math.round(maxBytes / 1024 / 1024)}MB`));
+        cb(null, chunk);
+      },
+    });
+    await pipeline(Readable.fromWeb(dl.body), guard, createWriteStream(rawPath));
+    if (received === 0) throw new Error('下载内容为空');
+    log('info', `B站视频已落盘 ${(received / 1024 / 1024).toFixed(1)}MB`);
+  } catch (err) {
+    await fsp.rm(rawPath, { force: true }).catch(() => {});
+    throw err;
+  } finally {
+    clearTimeout(dlTimer);
+  }
+
+  // 4) 非 mp4 先转封装；超过大小上限再压缩（QQ 发视频需要 mp4）
+  let finalPath = rawPath;
+  let compressed = false;
+  if (urlExt && urlExt !== 'mp4') {
+    finalPath = path.join(dir, 'video.mp4');
+    await runFfmpeg(['-y', '-i', rawPath, '-c', 'copy', '-movflags', '+faststart', finalPath]);
+  }
+  const rawSize = (await fsp.stat(rawPath).catch(() => ({ size: 0 }))).size;
+  if (rawSize > biliConfig().maxSizeMb * 1024 * 1024) {
+    const compressedPath = path.join(dir, 'video_compressed.mp4');
+    await runFfmpeg(['-y', '-i', finalPath, '-vf', "scale='min(1280,iw)':-2", '-c:v', 'libx264', '-crf', '28', '-preset', 'veryfast', '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', compressedPath]);
+    finalPath = compressedPath;
+    compressed = true;
+  }
+  const stat = await fsp.stat(finalPath);
+  // 压缩后仍超上限就别发了（QQ 侧也会失败，白白占用几 GB 磁盘和带宽）
+  if (stat.size > biliConfig().maxSizeMb * 1024 * 1024) {
+    // 先删掉这次下载的整个临时目录，否则 GB 级残留要等下次重启才 sweep
+    await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+    throw new Error(`视频压缩后仍超过 ${biliConfig().maxSizeMb}MB（${(stat.size / 1048576).toFixed(0)}MB）`);
+  }
+  return { file: finalPath, title: title || '', bytes: stat.size, compressed, qualityName, dir };
+}
+
+const activeDownloads = new Map(); // 原始链接 -> Promise（去重并发）
+function ensureDownload(url) {
+  if (activeDownloads.has(url)) return activeDownloads.get(url);
+  const p = downloadBilibiliVideo(url).finally(() => activeDownloads.delete(url));
+  activeDownloads.set(url, p);
+  return p;
+}
+
+// 处理 B站链接/小程序卡片：下载并回发视频
+async function handleBilibiliShare(event, url) {
+  const isGroup = event.message_type === 'group';
+  const userId = event.user_id;
+  const groupId = event.group_id;
+  const ack = '🐋 收到 B站链接，正在下载视频…（可能要等一会儿）';
+  if (isGroup) onebot.sendGroupMsg(groupId, ack);
+  else onebot.sendPrivateMsg(userId, ack);
+
+  try {
+    const result = await ensureDownload(url);
+    const cap = `【B站】${result.title || '视频'}${result.qualityName ? ' [' + result.qualityName + ']' : ''}${result.compressed ? '（视频较大，已压缩）' : ''}`;
+    const segments = [
+      { type: 'text', data: { text: cap } },
+      { type: 'video', data: { file: result.file } },
+    ];
+    if (isGroup) onebot.sendGroupSegments(groupId, segments);
+    else onebot.sendPrivateSegments(userId, segments);
+    log('info', `B站视频已发送: ${result.title || url} (${Math.round(result.bytes / 1024 / 1024)}MB)`);
+    // 发送后延时清理下载目录，避免占用磁盘
+    setTimeout(() => { fsp.rm(result.dir, { recursive: true, force: true }).catch(() => {}); }, 10 * 60 * 1000);
+    return true;
+  } catch (err) {
+    const msg = '🐋 B站视频下载失败：' + err.message.slice(0, 120);
+    if (isGroup) onebot.sendGroupMsg(groupId, msg);
+    else onebot.sendPrivateMsg(userId, msg);
+    log('error', `B站下载失败 ${url}:`, err.message);
+    return false;
+  }
+}
+
+// 启动时清理历史下载残留（上次进程重启可能没来得及删；残留文件已无引用，可安全删除）
+async function sweepDownloadDir() {
+  const dir = biliConfig().downloadDir;
+  try {
+    const entries = await fsp.readdir(dir, { withFileTypes: true });
+    let removed = 0;
+    for (const e of entries) {
+      try { await fsp.rm(path.join(dir, e.name), { recursive: true, force: true }); removed++; } catch {}
+    }
+    if (removed) log('info', `已清理历史下载残留 ${removed} 项`);
+  } catch {}
+}
+
+/** 模型正文里出现的 CQ 码一律降级成普通文字，避免被 NapCat 解析成动作（@全体、发图、踢人）。
+ *  用全角方括号断开语法：&#91; 也会被 NapCat 解码回 [，所以一并替换。 */
+function escapeCq(text) {
+  return String(text ?? '')
+    .replace(/&#91;/g, '［')
+    .replace(/&#93;/g, '］')
+    .replace(/\[CQ:/gi, '［CQ:');
+}
+
+function splitText(text, maxLen) {
+  const parts = [];
+  let rest = text;
+  while (rest.length > maxLen) {
+    let cut = rest.lastIndexOf('\n', maxLen);
+    if (cut < maxLen * 0.5) cut = maxLen;
+    parts.push(rest.slice(0, cut));
+    rest = rest.slice(cut).replace(/^\n+/, '');
+  }
+  if (rest) parts.push(rest);
+  return parts;
+}
+
+// =====================================================================
+// GPT 生图（gpt-image-*，走老张 OpenAI 兼容接口，同步返回 base64）
+// =====================================================================
+
+function imageConfig() {
+  const c = config.imageGen || {};
+  return {
+    enabled: c.enabled !== false,
+    trigger: c.trigger || '/画图',
+    requireAt: c.requireAt === true,
+    privateNatural: c.privateNatural !== false, // 私聊管理员自然语言识别（默认开）
+    groupNatural: c.groupNatural !== false,     // 群聊自然语言识别（默认开，需 @ 机器人）
+    baseURL: (c.baseURL || 'https://api2.laozhang.ai').replace(/\/+$/, ''),
+    model: c.model || 'gpt-image-2',
+    size: c.size || '1024x1024',
+    n: c.n || 1,
+    timeoutMs: c.timeoutMs || 300000,
+    maxConcurrent: c.maxConcurrent || 2,
+    cooldownMs: c.cooldownMs ?? 60000,
+    imageDir: c.imageDir || '/root/qq-dsh-bridge/images',
+  };
+}
+
+// 判断文本是否表达了"生成图片"的意图（自然语言，私聊管理员/群聊 @ 触发）
+/** 生图/生视频意图统一分类（四家模型两轮收敛方案）。
+ *  返回 { kind: 'image' | 'video' | 'none', why }
+ *  关键设计：不用两个独立布尔函数各自判定——那样"生成一张会动的图"会两边都真。
+ *  单一路径：共用排除 → 视频正判 → 图片正判 → none。 */
+const MEDIA_I = /(图|图片|图像|照片|插画|头像|壁纸|海报|封面|缩略图|配图|表情包|logo|绘画|画作)/i;
+const MEDIA_V = /(视频|短片|宣传片|动画|动图|gif|mv|vlog|video|会动的)/i;
+const MEDIA_VERB = /(生成|画|绘制|绘|创作|制作|做|出图|整|弄|搞|来一)/;
+const MEDIA_POLITE = /(帮我|给我|替我|请|麻烦|能不能|可不可以|可以)/;
+const MEDIA_META = /(功能|教程|用法|指令|命令|收费|多少钱|价格|额度|次数|排队|多久|多快|支持|入口|按钮|设置|参数|模型)/;
+const MEDIA_HOWTO = /(怎么|怎样|如何|咋|为什么|为啥|用什么|哪里|在哪|能不能|可不可以)/;
+const MEDIA_CONSUME = /(看|瞧|瞅|播放|打开|分析|总结|识别|解读|评价|点评|吐槽|转文字|提取|转码|压缩|剪辑|剪|裁剪|配音|配乐|下载|保存|上传|发送|转发|发我|收到|收下|截图|截取|录屏)/;
+const MEDIA_PAST = /(刚才|刚刚|之前|上次|上一个|昨天|以前)/;
+const MEDIA_QUOTE = /(他|她|别人|群友|有人|朋友|老师|据说|听说)/;
+const MEDIA_NEG = /(不要|别|甭|不用|无需|不需要|不想|先别|暂不|没让你|没叫你|不是让你|并非|不必|算了|取消|没必要)/;
+const MEDIA_NOT_TARGET = /(流程图|思维导图|脑图|架构图|时序图|拓扑图|甘特图|统计图|图表|表格|代码|报告|周报|文档|ppt|二维码|截图|发票|月卡|车票|优惠券|外卖|奶茶|饭|红包|定位|画得|画技|画笔|画家|试图|图标)/;
+
+function classifyMediaIntent(text) {
+  const raw = String(text || '');
+  let t = raw.normalize('NFKC').toLowerCase().trim();
+  if (!t) return { kind: 'none', why: 'empty' };
+  // 成对引号里的内容当引用处理（"他说'生成一张图'"不算下单）
+  t = t.replace(/[\u300c\u300e\u201c"][^\u300d\u300f\u201d"]{1,80}[\u300d\u300f\u201d"]/g, ' 引文 ').replace(/\s+/g, ' ').trim();
+  const polite = MEDIA_POLITE.test(t);
+  const hasI0 = MEDIA_I.test(t);
+  const hasV0 = MEDIA_V.test(t);
+
+  // 1) 斜杠强指令
+  if (/^\/(画图|生图|draw|img)\b/.test(t)) return { kind: 'image', why: 'slash' };
+  if (/^\/(视频|生视频|video|t2v|i2v)\b/.test(t)) return { kind: 'video', why: 'slash' };
+
+  // 2) 共用排除（必须在任何正判之前：否则"怎么让这张图动起来"会先被动画规则命中）
+  if (MEDIA_META.test(t) && !polite) return { kind: 'none', why: 'meta' };
+  if (MEDIA_HOWTO.test(t) && !polite) return { kind: 'none', why: 'howto' };
+  if (MEDIA_NOT_TARGET.test(t) && !hasI0 && !hasV0) return { kind: 'none', why: 'not-media-target' };
+  if (MEDIA_CONSUME.test(t) && !/(生成|画|制作|做一)/.test(t)) return { kind: 'none', why: 'consume' };
+  if (MEDIA_CONSUME.test(t) && !/(再|重新|改|换成|转成)/.test(t)) return { kind: 'none', why: 'consume-mixed' };
+  if (MEDIA_PAST.test(t) && !/(再|重新|也)/.test(t)) return { kind: 'none', why: 'past' };
+  if (MEDIA_QUOTE.test(t) && /(说|问|讲|让|做|发)/.test(t)) return { kind: 'none', why: 'quote' };
+  if (/(用|拿)[^。！？!?\n]{1,10}(生成|画)了/.test(t)) return { kind: 'none', why: 'third-party-tool' };
+  if (/(是谁|谁)(做的|画的|生成)|哪来的|哪儿来的/.test(t)) return { kind: 'none', why: 'who-made' };
+  if (/(随便说说|开玩笑|别当真|闹着玩|不是真|只是说说)/.test(t)) return { kind: 'none', why: 'joking' };
+  if (/(是|由)[^。！？!?\n]{0,6}(ai|人工智能)?[^。！？!?\n]{0,4}(生成|画)的(吧|吗|？|\?)?\s*$/.test(t)) return { kind: 'none', why: 'statement' };
+  if (/(千万别|别让|不让|不要让它|别让它)[^。！？!?\n]{0,8}(动|变成)/.test(t)) return { kind: 'none', why: 'neg-animate' };
+  for (const clause of t.split(/[。！？!?；;\n]/)) {
+    if (MEDIA_NEG.test(clause) && /(生成|画|制作|做|出图|整|弄|搞|动起来)/.test(clause) && !/(而是|改成|换成|要)/.test(clause)) {
+      return { kind: 'none', why: 'negated' };
+    }
+  }
+  if ((/[?？]\s*$/.test(t) || /(吗|么)[。!！]?\s*$/.test(t) || /吧[。!！]?\s*$/.test(t)) && !polite) {
+    return { kind: 'none', why: 'question' };
+  }
+
+  // 3) 关键词（显式模式词）
+  if (/文生视频|图生视频|\bi2v\b|\bt2v\b/.test(t)) return { kind: 'video', why: 'keyword-v2v' };
+  if (/文生图|图生图|\bt2i\b/.test(t)) return { kind: 'image', why: 'keyword-t2i' };
+
+  // 4) 让图动起来 / 图转动态（不含"视频"也算视频）
+  if (/(让|使|把|将)[^。！？!?\n]{0,30}(图|图片|照片|头像|画|插画|壁纸|表情包|它|这个|里面|里的人物|人物)[^。！？!?\n]{0,20}(动起来|动一动|活过来|变成动态|做成动态|动态头像|动态图|做成视频|转成视频|变成视频|改成动态)/.test(t)) {
+    return { kind: 'video', why: 'animate-image' };
+  }
+  // 5) 图生图改风格
+  if (/(把|将)[^。！？!?\n]{0,10}(图|图片|照片|头像|画|插画|壁纸|海报)/.test(t)
+    && /(改成|变成|转成|换成|重绘|渲染成)/.test(t)
+    && /(水彩|油画|素描|动漫|像素|国风|赛博朋克|风格|画风|二次元|写实|手绘|卡通)/.test(t)) {
+    return { kind: 'image', why: 'restyle' };
+  }
+  // 6) 产物是海报/封面/缩略图 → 判图（"做一张短片海报""给这个视频做封面"都是要图）
+  if (/(海报|封面|缩略图|配图|剧照)/.test(t) && /(做|生成|画|来|整)/.test(t)) {
+    return { kind: 'image', why: 'cover-art' };
+  }
+  // 7) 再/重新生成一张（无视频痕迹 → 图）
+  if (/(再|重新)(帮我|给我)?(生成|画|做|来)/.test(t) && !hasV0) return { kind: 'image', why: 'regen-image' };
+
+  const hasV = hasV0;
+  const hasI = hasI0;
+  const hasVerb = MEDIA_VERB.test(t);
+
+  // 8) 正判
+  if (hasV && hasVerb) return { kind: 'video', why: 'video-target' };
+  if (/(动图|gif|会动的图)/.test(t) && hasVerb) return { kind: 'video', why: 'animated-gif' };
+  if (hasI && hasVerb) return { kind: 'image', why: 'image-target' };
+  // 9) 省略产物：动词 + 量词 + 描述（"画一张星空下的城堡""来个毕业季宣传片"）
+  const trimmed = t.replace(/[。！？!?，,、\s]+$/, '');
+  if (/(^|[，,；;\s]|帮我|给我|请|麻烦)(生成|画|绘制|绘|来|整|弄|做)(一下|一个|一张|一幅)?(一?[张幅个只段])[^。！？!?\n]{2,40}$/.test(trimmed)) {
+    if (hasV) return { kind: 'video', why: 'verb-measure-video' };
+    return { kind: 'image', why: 'verb-measure-desc' };
+  }
+  return { kind: 'none', why: 'no-match' };
+}
+
+function isImageGenerationIntent(text) {
+  return classifyMediaIntent(text).kind === 'image';
+}
+
+function dataUriToBuffer(dataUri) {
+  const m = /^data:[^;]+;base64,([\s\S]+)$/.exec(dataUri);
+  if (!m) throw new Error('参考图不是 base64 data URI');
+  return Buffer.from(m[1], 'base64');
+}
+
+// 从 base64 解码并落盘，返回本地图片文件绝对路径
+async function saveGeneratedImageData(b64, dir) {
+  const buf = Buffer.from(b64, 'base64');
+  if (!buf.length) throw new Error('图片内容为空');
+  const mime = detectImageMime(buf);
+  const ext = mime ? mime.split('/')[1] : 'png';
+  await fsp.mkdir(dir, { recursive: true });
+  const file = path.join(dir, `${Date.now()}.${ext}`);
+  await fsp.writeFile(file, buf);
+  return file;
+}
+
+// 文生图：POST /v1/images/generations，同步返回 base64 / url
+async function generateImageText(prompt, cfg) {
+  const url = `${cfg.baseURL}/v1/images/generations`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${IMAGE_API_KEY}`,
+    },
+    body: JSON.stringify({ model: cfg.model, prompt, size: cfg.size, n: cfg.n }),
+    signal: AbortSignal.timeout(cfg.timeoutMs),
+  });
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(`生成失败 HTTP ${res.status}: ${j?.error?.message || j?.message || ''}`.slice(0, 200));
+  }
+  const b64 = j?.data?.[0]?.b64_json;
+  if (b64) return await saveGeneratedImageData(b64, cfg.imageDir);
+  const imgUrl = j?.data?.[0]?.url;
+  if (imgUrl) return await saveGeneratedImage(imgUrl, cfg.imageDir);
+  throw new Error('生成成功但未返回图片');
+}
+
+// 手工拼 multipart/form-data 请求体（Buffer），避免 undici FormData 流式 chunked 导致上游网关挂起
+// files: [{ field, name, buf, mime }]
+function buildMultipart(fields, files) {
+  const boundary = `----dsh${Date.now()}${Math.random().toString(16).slice(2)}`;
+  const parts = [];
+  for (const [name, value] of Object.entries(fields)) {
+    parts.push(Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`
+    ));
+  }
+  for (const f of files) {
+    parts.push(Buffer.from(
+      `--${boundary}\r\nContent-Disposition: form-data; name="${f.field}"; filename="${f.name}"\r\nContent-Type: ${f.mime}\r\n\r\n`
+    ));
+    parts.push(f.buf);
+    parts.push(Buffer.from('\r\n'));
+  }
+  parts.push(Buffer.from(`--${boundary}--\r\n`));
+  return { body: Buffer.concat(parts), contentType: `multipart/form-data; boundary=${boundary}` };
+}
+
+// =====================================================================
+// 大肥鱼人设参考图：画面里要出现"大肥鱼/你"时，自动带上人设图走图生图
+// =====================================================================
+const PERSONA_DIR = path.join(path.dirname(new URL(import.meta.url).pathname), 'persona');
+const PERSONA_FILES = ['2-threeview.jpg'];
+const PERSONA_FALLBACK = '2-threeview.jpg'; // 上游不支持多图时只带这一张
+const PERSONA_PROMPT =
+  '【角色设定】参考图中的蓝发女孩是角色「大肥鱼」（DeepSeek 的蓝色鲸鱼娘），这张是她的官方人设三视图（正面、侧面、背面）。' +
+  '画面中出现的大肥鱼必须严格按参考图还原：深蓝到浅蓝渐变的长卷发、头顶一根呆毛、白色荷叶边女仆头饰、' +
+  '头两侧深蓝色鲸鱼鳍状耳朵并配蓝色蝴蝶结、蓝色大眼睛、深蓝色长袖女仆裙配金色花纹裙摆与白色荷叶边、' +
+  '胸前深蓝领结配蓝宝石、印有小鲸鱼图案的白色围裙、身后深蓝色鲸鱼尾巴、白色短袜和深蓝色玛丽珍鞋；' +
+  '画风为可爱的日系 Q 版插画。除非用户另有要求，保持这些特征不变。' +
+  '用户消息里的"你""你自己""本鱼""机器人"都指大肥鱼。\n【用户要求】';
+
+// 判断绘图请求里是否要画出机器人自己（大肥鱼）
+function mentionsPersona(text) {
+  if (!text) return false;
+  const t = text.toLowerCase();
+  if (/大肥鱼|肥鱼|本鱼|鲸鱼娘|deepseek\s*娘|自画像|自拍/.test(t)) return true;
+  if (/你自己|你本人|你的(?:样子|形象|人设|照片|画像|自拍|q版|模样|外貌|cos)/.test(t)) return true;
+  // "画你/画一张你/生成你…"、"你和/你跟/和��/跟你/与你/陪你"、"我们俩/咱俩"
+  if (/(?:画|生成|绘制|来|做|拍)(?:一?[张个幅只段条部])?(?:一下)?你(?!们|画|帮|给|生成|随便|看|觉得|能|可以|再|自由)/.test(t)) return true;
+  if (/(?:和|跟|与|陪|抱着?|牵着?)你(?!们|画|帮|生成)|你(?:和|跟|与|抱着?|牵着?)(?!我说)/.test(t)) return true;
+  if (/(?:机器人|bot)(?:自己|的样子|的形象|本人)/.test(t)) return true;
+  // 替换类表达：把这张图里的人换成你 / 替换成你 / 改成你 / 画成你 / 变成大肥鱼的画风…
+  if (/(?:换|替换|改成|改|变成|变|画成|画|生成成|做成|P成|p成|ps成)成?你(?![们])/.test(t)) return true;
+  if (/(把|将)[^。！？；;\n]{0,10}(?:人物|角色|主角|人|这张图|图里|画面)[^。！？；;\n]{0,6}(?:换|替换|改|变)(?:成|为)?\s*你/.test(t)) return true;
+  if (/你(?:替换|换掉|顶上|代入)/.test(t)) return true;
+  return false;
+}
+
+// 是否是"把人设替换进参考图"类请求（用于强化提示词）
+function isPersonaReplaceIntent(text) {
+  if (!text) return false;
+  const t = text.toLowerCase();
+  return /(?:换|替换|改|变成|画|P|p|ps)成你/.test(t)
+    || /(把|将)[^。！？；;\n]{0,10}(?:人物|角色|主角|人|这张图|图里)[^。！？；;\n]{0,6}(?:换|替换|改|变)(?:成|为)?\s*你/.test(t);
+}
+
+async function loadPersonaFiles(names) {
+  const out = [];
+  for (const n of names) {
+    const buf = await fsp.readFile(path.join(PERSONA_DIR, n));
+    out.push({ name: n, buf, mime: detectImageMime(buf) || 'image/png' });
+  }
+  return out;
+}
+
+// 三视图 → 单张正面立绘：Wan 参考生视频会把"三个人并排 + 白底"的排版整张复刻成画面，
+// 直接拿三视图当 reference_image 时首帧经常就是这张三视图本身。
+// 这里用 ffmpeg 把最左边的正面像裁出来（结果缓存到 persona/.cache/，只算一次）。
+const PERSONA_FRONT_CACHE = path.join(PERSONA_DIR, '.cache', '2-threeview-front.jpg');
+
+function execFileAsync(cmd, args, timeout = 30000) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { timeout }, (err, stdout, stderr) => {
+      if (err) { err.stderr = String(stderr || '').slice(0, 300); reject(err); }
+      else resolve(String(stdout || ''));
+    });
+  });
+}
+
+async function loadPersonaFrontImage() {
+  if (config.videoGen?.personaCrop === false) return null;
+  const src = path.join(PERSONA_DIR, PERSONA_FILES[0]);
+  // 缓存有效性：人设图没改过就直接用（人设图换图后自动重裁）
+  try {
+    const [cacheStat, srcStat] = await Promise.all([fsp.stat(PERSONA_FRONT_CACHE), fsp.stat(src)]);
+    if (cacheStat.size > 1024 && cacheStat.mtimeMs >= srcStat.mtimeMs) {
+      const buf = await fsp.readFile(PERSONA_FRONT_CACHE);
+      if (buf.length) return { name: 'persona-front.jpg', buf, mime: 'image/jpeg' };
+    }
+  } catch {}
+
+  try {
+    const dim = (await execFileAsync('ffprobe', [
+      '-v', 'error', '-select_streams', 'v:0',
+      '-show_entries', 'stream=width,height', '-of', 'csv=p=0', src,
+    ])).trim().split(',').map(Number);
+    const [w, h] = dim;
+    if (!(w > 0 && h > 0)) throw new Error(`读不到三视图尺寸: ${dim.join('x')}`);
+    // 三视图布局：左 1/3 是正面像，中间侧面、右边背面；只留正面那格（右侧多留会带进侧脸的头发）
+    const cw = Math.round(w * 0.33);
+    const ch = h;
+    const cx = Math.round(w * 0.024);
+    if (!(cw > 0 && ch > 0 && cw / ch > 0.35 && cw / ch < 0.95)) throw new Error(`三视图比例异常 ${w}x${h}，不裁切`);
+    await fsp.mkdir(path.dirname(PERSONA_FRONT_CACHE), { recursive: true });
+    await execFileAsync('ffmpeg', [
+      '-y', '-v', 'error', '-i', src,
+      '-vf', `crop=${cw}:${ch}:${cx}:0`,
+      '-q:v', '2', PERSONA_FRONT_CACHE,
+    ]);
+    const buf = await fsp.readFile(PERSONA_FRONT_CACHE);
+    log('info', `人设三视图已裁出正面立绘 ${cw}x${ch}（${Math.round(buf.length / 1024)}KB）`);
+    return { name: 'persona-front.jpg', buf, mime: 'image/jpeg' };
+  } catch (err) {
+    log('warn', `人设正面裁切失败，回退整张三视图: ${err.message}`);
+    return null;
+  }
+}
+
+// 视频用的人设参考图：优先正面单人立绘，失败再退回三视图
+async function loadPersonaRefForVideo() {
+  const front = await loadPersonaFrontImage();
+  if (front) return front;
+  const [one] = await loadPersonaFiles(PERSONA_FILES.slice(0, 1));
+  return one || null;
+}
+
+// 图生图：POST /v1/images/edits（multipart: image / image[] + prompt）
+// images: [{ name, buf, mime }]，多张时用 image[] 字段
+async function generateImageEdit(prompt, images, cfg) {
+  const url = `${cfg.baseURL}/v1/images/edits`;
+  const fields = { model: cfg.model, prompt };
+  if (cfg.size) fields.size = cfg.size;
+  if (cfg.n != null) fields.n = String(cfg.n);
+  const field = images.length > 1 ? 'image[]' : 'image';
+  const files = images.map((im) => ({ field, name: im.name, buf: im.buf, mime: im.mime }));
+  const { body, contentType } = buildMultipart(fields, files);
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${IMAGE_API_KEY}`,
+      'Content-Type': contentType,
+    },
+    body,
+    signal: AbortSignal.timeout(cfg.timeoutMs),
+  });
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const e = new Error(`图生图失败 HTTP ${res.status}: ${j?.error?.message || j?.message || ''}`.slice(0, 200));
+    e.status = res.status;
+    throw e;
+  }
+  const b64 = j?.data?.[0]?.b64_json;
+  if (b64) return await saveGeneratedImageData(b64, cfg.imageDir);
+  const imgUrl = j?.data?.[0]?.url;
+  if (imgUrl) return await saveGeneratedImage(imgUrl, cfg.imageDir);
+  throw new Error('图生图成功但未返回图片');
+}
+
+// 统一入口：refImages 为用户参考图 data URI 数组（0..4 张）；withPersona 为 true 时附带大肥鱼人设图
+async function generateImage(prompt, refImages = [], withPersona = false) {
+  const cfg = imageConfig();
+  if (!IMAGE_API_KEY) throw new Error('未配置 LAOZHANG_API_KEY');
+  const list = Array.isArray(refImages) ? refImages : refImages ? [refImages] : [];
+  const userImgs = list.slice(0, RECENT_IMAGE_SEND_MAX).map((uri, i) => {
+    const buf = dataUriToBuffer(uri);
+    return { name: `reference-${i + 1}.png`, buf, mime: detectImageMime(buf) || 'image/png' };
+  });
+  if (!withPersona) {
+    return userImgs.length ? generateImageEdit(prompt, userImgs, cfg) : generateImageText(prompt, cfg);
+  }
+  const replaceMode = isPersonaReplaceIntent(prompt);
+  const userHint = userImgs.length
+    ? (replaceMode
+      ? `\n（最后${userImgs.length > 1 ? ` ${userImgs.length} ` : ''}张参考图是用户要改的原图：把图中的人物/角色替换成参考三视图里的大肥鱼本人，`
+        + '保持原图的构图、姿势、场景、服饰风格与画面里的文字不变，只把角色身份换掉。）'
+      : userImgs.length > 1
+        ? `\n（最后 ${userImgs.length} 张参考图是用户提供的图片，按用户要求把它们的元素组合/替换到画面里。）`
+        : '\n（最后一张参考图是用户提供的图片，按用户要求参考它。）')
+    : '';
+  const fullPrompt = PERSONA_PROMPT + prompt + userHint;
+  try {
+    const persona = await loadPersonaFiles(PERSONA_FILES);
+    return await generateImageEdit(fullPrompt, [...persona, ...userImgs], cfg);
+  } catch (err) {
+    // 上游不接受多图（4xx）时退回只带一张三视图
+    if (err.status && err.status >= 400 && err.status < 500) {
+      log('warn', `人设多图生成失败，改用单张三视图重试: ${err.message}`);
+      const one = await loadPersonaFiles([PERSONA_FALLBACK]);
+      return generateImageEdit(fullPrompt, userImgs.length ? userImgs : one, cfg);
+    }
+    throw err;
+  }
+}
+
+// 下载生成的图片到本地目录，返回绝对路径
+async function saveGeneratedImage(url, dir) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(60000) });
+  if (!res.ok) throw new Error(`下载图片失败 HTTP ${res.status}`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (!buf.length) throw new Error('图片内容为空');
+  const mime = detectImageMime(buf);
+  const ext = mime ? mime.split('/')[1] : 'png';
+  await fsp.mkdir(dir, { recursive: true });
+  const file = path.join(dir, `${Date.now()}.${ext}`);
+  await fsp.writeFile(file, buf);
+  return file;
+}
+
+// 从消息里提取全部图片，按出现顺序返回 data URI 列表（最多 max 张）
+async function extractReferenceImages(cqMessage, max = 4) {
+  if (!messageHasImage(cqMessage)) return [];
+  try {
+    const blocks = await extractContentBlocks(cqMessage);
+    const imgs = blocks.filter((b) => b.type === 'image' && b.data);
+    if (imgs.length > max) log('warn', `消息带 ${imgs.length} 张参考图，超过上限 ${max}，只取前 ${max} 张`);
+    return imgs.slice(0, max).map((img) => `data:${img.mimeType || 'image/png'};base64,${img.data}`);
+  } catch (err) {
+    log('warn', '提取参考图失败:', err.message);
+    return [];
+  }
+}
+
+// 从消息里提取第一张图片作为图生图参考图，返回 data URI（无图返回 null）
+async function extractFirstReferenceImage(cqMessage) {
+  const [first] = await extractReferenceImages(cqMessage, 1);
+  return first || null;
+}
+
+// ---------- 上下文图片缓存：支持"照着刚才那张图改" ----------
+// 同一会话（私聊）或同一群内同一成员（群聊）最近发过的图，按发送者记一份，
+// 供后续不带图但指代"这张图/这个图/照着改"的请求复用。
+// 只存 CQ 图片段（URL/base64），真正需要时才下载，避免为每条群图片消耗带宽。
+const RECENT_IMAGE_MAX = 400;      // 缓存 key（会话+成员）上限
+const RECENT_IMAGE_KEEP = 8;       // 每个 key 保留最近几张图
+const RECENT_IMAGE_SEND_MAX = 4;   // 单次生图最多带几张参考图
+const recentImageCache = new Map(); // `${chatKey}:${userId}` -> { at, items: [{ at, data }] }
+const GROUP_IMAGE_KEEP = 8;
+const groupImageCache = new Map(); // groupId -> [{ at, data, sender }]（群内任何人发的图，供"上面的图"引用）
+
+function recentImageTtlMs() {
+  const minutes = Number(config.imageGen?.contextImageTtlMinutes ?? 10);
+  return (Number.isFinite(minutes) && minutes > 0 ? minutes : 10) * 60 * 1000;
+}
+
+function chatKeyOf(event) {
+  return event.message_type === 'group' ? `g${event.group_id}` : `p${event.user_id}`;
+}
+
+// 取消息里的第一个图片段原始数据（数组格式或 CQ 字符串格式）
+function allImageSegmentData(cqMessage) {
+  if (Array.isArray(cqMessage)) {
+    return cqMessage.filter((s) => s.type === 'image' && s.data).map((s) => s.data);
+  }
+  if (typeof cqMessage === 'string') {
+    const out = [];
+    const re = /\[CQ:image,([^\]]*)\]/g;
+    let m;
+    while ((m = re.exec(cqMessage))) out.push(parseCqParams(m[1]));
+    return out;
+  }
+  return [];
+}
+
+function firstImageSegmentData(cqMessage) {
+  return allImageSegmentData(cqMessage)[0] || null;
+}
+
+// 记录本条消息中的全部图片（按出现顺序追加，同一会话同一成员保留最近 N 张）
+function rememberIncomingImage(event) {
+  const list = allImageSegmentData(event.message);
+  if (!list.length) return;
+  const key = `${chatKeyOf(event)}:${event.user_id}`;
+  const now = Date.now();
+  const entry = recentImageCache.get(key) || { at: now, items: [] };
+  for (const data of list) entry.items.push({ at: now, data });
+  if (entry.items.length > RECENT_IMAGE_KEEP) entry.items = entry.items.slice(-RECENT_IMAGE_KEEP);
+  entry.at = now;
+  recentImageCache.set(key, entry);
+  if (recentImageCache.size > RECENT_IMAGE_MAX) {
+    const cutoff = now - recentImageTtlMs();
+    for (const [k, v] of recentImageCache) if (v.at < cutoff) recentImageCache.delete(k);
+  }
+  if (event.message_type === 'group' && event.group_id != null) {
+    const gkey = String(event.group_id);
+    const g = groupImageCache.get(gkey) || [];
+    for (const data of list) g.push({ at: now, data, sender: event.user_id });
+    groupImageCache.set(gkey, g.slice(-GROUP_IMAGE_KEEP));
+  }
+  log('info', `已记录上下文图片 ${key}：本条 ${list.length} 张，累计保留 ${entry.items.length} 张`);
+}
+
+// 取该发送者在本会话 TTL 内的图（按时间顺序，旧的在前），返回 data URI 数组
+async function pickContextImages(event, limit = RECENT_IMAGE_KEEP, ttlOverrideMs = null) {
+  const key = `${chatKeyOf(event)}:${event.user_id}`;
+  const hit = recentImageCache.get(key);
+  if (!hit) return [];
+  const ttl = Number(ttlOverrideMs) > 0 ? Number(ttlOverrideMs) : recentImageTtlMs();
+  const fresh = hit.items.filter((it) => Date.now() - it.at <= ttl);
+  if (!fresh.length) {
+    recentImageCache.delete(key);
+    return [];
+  }
+  if (fresh.length !== hit.items.length) {
+    hit.items = fresh;
+    recentImageCache.set(key, hit);
+  }
+  const picked = fresh.slice(-limit);
+  if (picked.length) {
+    log('info', `命中上下文图片 ${key}：可用 ${picked.length} 张（最近一张 ${Math.round((Date.now() - picked[picked.length - 1].at) / 1000)} 秒前）`);
+  }
+  return picked;   // [{ at, data }]
+}
+
+// 取群内任何人最近发的图（TTL 内），给"上面的图/楼上的图"这类群内指代用
+async function pickGroupImages(event, limit = RECENT_IMAGE_KEEP, ttlOverrideMs = null) {
+  if (event.message_type !== 'group' || event.group_id == null) return [];
+  const gkey = String(event.group_id);
+  const arr = groupImageCache.get(gkey);
+  if (!arr || !arr.length) return [];
+  const ttl = Number(ttlOverrideMs) > 0 ? Number(ttlOverrideMs) : recentImageTtlMs();
+  const fresh = arr.filter((it) => Date.now() - it.at <= ttl);
+  if (!fresh.length) {
+    groupImageCache.delete(gkey);
+    return [];
+  }
+  if (fresh.length !== arr.length) groupImageCache.set(gkey, fresh);
+  const picked = fresh.slice(-limit);
+  if (picked.length) {
+    log('info', `命中群上下文图片 g${gkey}：可用 ${picked.length} 张（最后一张来自 ${picked[picked.length - 1].sender}，${Math.round((Date.now() - picked[picked.length - 1].at) / 1000)} 秒前）`);
+  }
+  return picked;   // [{ at, data, sender }]
+}
+
+// 该发送者本会话是否有一张 TTL 内的图（只看有没有，不下载）
+function hasFreshContextImage(event) {
+  const key = `${chatKeyOf(event)}:${event.user_id}`;
+  const hit = recentImageCache.get(key);
+  if (!hit) return false;
+  if (Date.now() - hit.at > recentImageTtlMs()) {
+    recentImageCache.delete(key);
+    return false;
+  }
+  return hit.items.length > 0;
+}
+
+// 文本是否在指代"刚才那张图/这个图"（缺图时应提示补图，而不是凭空直出）
+function mentionsReferencedImage(text) {
+  if (!text) return false;
+  // 直接指代某张图（含"上面的图/楼上的图/刚发的图"这类群里指点上下文图片的说法）
+  if (/(这张图|这个图|那张图|那个图|该图|此图|上图|下图|如图|附图|原图|底图|参考图|这张照片|这个照片|刚才(?:的|那)?(?:张)?图|上面的图|上面那张|上面这张|上面的照片|楼上的图|楼上那张|前面的图|前面那张|刚发的图|刚发那张|刚才发的图|群里那张|群里发的图)/.test(text)) return true;
+  // "照着/参照/基于…+ 图/照片/这张"（不把"参照某风格""模仿某画风"当成指代）
+  return /(照着|参照|仿照|模仿|基于|根据|按)[^。！？；;\n]{0,6}(?:图|照片|这张|那张|这个|它)/.test(text);
+}
+
+// 中文/阿拉伯数字 → 整数（支持 一…十、十一、二十一、两）
+function cnNumToInt(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  if (/^\d+$/.test(s)) return Number(s);
+  const map = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+  if (s === '十') return 10;
+  if (s.includes('十')) {
+    const [a, b] = s.split('十');
+    return (a ? (map[a] ?? 0) : 1) * 10 + (b ? (map[b] ?? 0) : 0);
+  }
+  return map[s] ?? null;
+}
+
+// 文本里点名的图序号（1 起）：「第2张」「图3」「第二幅」
+function referencedOrdinals(text) {
+  const out = [];
+  // 中文和阿拉伯数字都要认：用户写的是"图一人物和图二人物"，只认 [0-9] 时会被当成"没有指代任何图"
+  const re = /(?:第\s*([0-9一二两三四五六七八九十]+)\s*[张幅个帧])|(?:图\s*([0-9一二两三四五六七八九十]+))/g;
+  let m;
+  while ((m = re.exec(text || ''))) {
+    const n = cnNumToInt(m[1] || m[2]);
+    if (n && n > 0 && !out.includes(n)) out.push(n);
+  }
+  return out;
+}
+
+// 是否明确要多张（这几张/都参考/两张…）
+function mentionsMultipleImages(text) {
+  return /(这几张|这些图|这几幅|这几张图|所有图|全部图|每一张|每张图|这两张|那两张|这两幅|都要|都用)/.test(text || '');
+}
+
+// 按"发送节奏"切批：从最新往前，相邻间隔超过 gap 就切开。
+// 「第1张/第2张」只在最后一批里数，避免把几分钟前别的任务留下的图算进来。
+function burstSlice(candidates, want) {
+  const gap = Math.max(5, Number(config.imageGen?.contextImageBurstGapSeconds ?? 60)) * 1000;
+  if (!candidates.length) return [];
+  let start = candidates.length - 1;
+  while (start > 0 && candidates[start].at - candidates[start - 1].at <= gap) start--;
+  let burst = candidates.slice(start);
+  while (burst.length < want && start > 0) {
+    let s = start - 1;
+    while (s > 0 && candidates[s].at - candidates[s - 1].at <= gap) s--;
+    burst = candidates.slice(s);
+    start = s;
+  }
+  return burst;
+}
+
+// 选出本次要传给上游接口的参考图（生图 / 视频共用同一套来源判定）
+// limit：本接口最多带几张（生图 4 张，Wan 参考图最多 10 张）
+// 返回 { uris: string[], source: 'inline'|'context'|'none', problem: null|'missing'|'range:<越界序号>:<可用张数>' }
+async function selectReferenceImages(event, prompt, opts = {}) {
+  // opts: { limit, ttlMs, batchMs } —— 视频素材常是"先发图、过一会儿再下指令"，
+  // 所以视频路径可以传更宽的时间窗，生图沿用默认（imageGen.contextImage*）
+  const maxN = Math.max(1, Math.min(10, Number(opts.limit) || RECENT_IMAGE_SEND_MAX));
+  const ttlMs = Number(opts.ttlMs) > 0 ? Number(opts.ttlMs) : null;
+  const inline = await extractReferenceImages(event.message, maxN);
+  const ordinals = referencedOrdinals(prompt);
+  const wantsRef = mentionsReferencedImage(prompt) || ordinals.length > 0 || mentionsMultipleImages(prompt);
+  const source = inline.length ? 'inline' : wantsRef ? 'context' : 'none';
+  if (source === 'none') return { uris: [], source, problem: null };
+
+  // 统一成 [{ at, uri? , data? }]：内联图直接有 uri，上下文图是待解析的 CQ 段
+  const now = Date.now();
+  let pools = inline.length
+    ? inline.map((uri) => ({ at: now, uri }))
+    : await pickContextImages(event, RECENT_IMAGE_KEEP, ttlMs);
+  let effectiveSource = source;
+  if (!pools.length && source === 'context') {
+    pools = await pickGroupImages(event, RECENT_IMAGE_KEEP, ttlMs);
+    if (pools.length) effectiveSource = 'group';
+  }
+  if (!pools.length) return { uris: [], source: 'none', problem: 'missing' };
+
+  // 「第1张/第2张」按"最近一波图"理解：只在该时间窗内数序号，
+  // 避免把上一个任务留下的老图算成第 1 张。
+  const batchMs = Number(opts.batchMs) > 0
+    ? Number(opts.batchMs)
+    : Math.max(1, Number(config.imageGen?.contextImageBatchMinutes ?? 5)) * 60 * 1000;
+  const windowed = pools.filter((e) => now - e.at <= batchMs);
+  const candidates = windowed.length ? windowed : pools;
+
+  let selected;
+  if (ordinals.length) {
+    const need = Math.max(...ordinals);
+    const burst = burstSlice(candidates, need);
+    const bad = ordinals.filter((n) => n > burst.length);
+    if (bad.length) return { uris: [], source: effectiveSource, problem: `range:${bad.join('/')}:${burst.length}` };
+    selected = ordinals.map((n) => burst[n - 1]);
+  } else if (mentionsMultipleImages(prompt)) {
+    selected = burstSlice(candidates, 1).slice(-maxN);
+  } else {
+    selected = [candidates[candidates.length - 1]];
+  }
+
+  const picked = [];
+  const seen = new Set();
+  const fp = [];
+  for (const e of selected) {
+    if (!e) continue;
+    let uri = e.uri;
+    if (!uri) {
+      const block = await resolveImageBlock(e.data);
+      if (!block?.data) continue;
+      uri = `data:${block.mimeType || 'image/png'};base64,${block.data}`;
+    }
+    if (seen.has(uri)) continue;
+    seen.add(uri);
+    picked.push(uri);
+    fp.push(crypto.createHash('sha1').update(uri).digest('hex').slice(0, 8));
+    if (picked.length >= maxN) break;
+  }
+  log('info', `参考图选定 source=${effectiveSource} 缓存=${pools.length} 张 候选=${candidates.length} 张 传入=${picked.length} 张${ordinals.length ? ` 点名=${ordinals.join(',')}` : ''} 指纹=[${fp.join(',')}]`);
+  return { uris: picked, source: effectiveSource, problem: null };
+}
+
+// 文生图并发控制：超过上限直接拒绝，避免成本失控
+let imageBusy = 0;
+const lastImageAt = new Map(); // userId -> 上次成功/提交时间戳（冷却）
+async function handleImageRequest(event, prompt) {
+  const cfg = imageConfig();
+  const isGroup = event.message_type === 'group';
+  const userId = event.user_id;
+  const groupId = event.group_id;
+
+  // 每用户冷却：防止刷图烧钱
+  const last = lastImageAt.get(userId) || 0;
+  if (cfg.cooldownMs > 0 && Date.now() - last < cfg.cooldownMs) {
+    const wait = Math.ceil((cfg.cooldownMs - (Date.now() - last)) / 1000);
+    const cd = `🎨 太快啦，请 ${wait} 秒后再试～`;
+    if (isGroup) onebot.sendGroupMsg(groupId, cd);
+    else onebot.sendPrivateMsg(userId, cd);
+    return;
+  }
+
+  if (imageBusy >= cfg.maxConcurrent) {
+    const busy = '🎨 当前绘图任务较多，请稍后再试～';
+    if (isGroup) onebot.sendGroupMsg(groupId, busy);
+    else onebot.sendPrivateMsg(userId, busy);
+    return;
+  }
+
+  // 立刻占位：下面 selectReferenceImages 是 await，若等它返回后再自增，
+  // 并发请求会同时通过上面的检查（TOCTOU），把 maxConcurrent 撑爆。
+  lastImageAt.set(userId, Date.now());   // 与占位同步打时间戳：冷却判断不能再留给 await 之后
+  imageBusy++;
+  try {
+
+  // 参考图来源：① 本条消息自带图；② 提示词指代图片 + 该发送者在本会话 TTL 内发过图。
+  // 纯提示词（"画一张戴帽子的橘猫"）一律文生图，绝不因为上下文里有图就当成图生图。
+  // 多图规则：「第2张/图3」按点名取；「这几张/两张/都参考」取最近多张；否则取最近一张。
+  const sel = await selectReferenceImages(event, prompt);
+  if (sel.problem === 'missing') {
+    const tip = '🎨 没找到你要参考的图。把图发我（同一会话里刚发过也行），我就照着改；'
+      + '只是想直接画的话，把画面描述清楚发我即可～';
+    if (isGroup) onebot.sendGroupMsg(groupId, tip);
+    else onebot.sendPrivateMsg(userId, tip);
+    log('info', `图生图缺图，已提示补图 ${isGroup ? '群' : '私'}#${isGroup ? groupId : userId} 来自 ${userId}: "${prompt.slice(0, 60)}"`);
+    return;
+  }
+  if (typeof sel.problem === 'string' && sel.problem.startsWith('range:')) {
+    const [, bad, total] = sel.problem.split(':');
+    const tip = `🎨 你点名的是第 ${bad} 张，但我这边只能引用 ${total} 张图。`
+      + '把要用的图再发一遍，或者改说「用最后一张」～';
+    if (isGroup) onebot.sendGroupMsg(groupId, tip);
+    else onebot.sendPrivateMsg(userId, tip);
+    log('info', `参考图序号越界（第 ${bad} 张 / 共 ${total} 张）: "${prompt.slice(0, 60)}"`);
+    return;
+  }
+  if (!sel.uris.length && hasFreshContextImage(event) && !mentionsReferencedImage(prompt)) {
+    log('info', `提示词未指代图片，忽略上下文里的图，按文生图处理: "${prompt.slice(0, 60)}"`);
+  }
+
+  const withPersona = mentionsPersona(prompt);
+  const refKind = sel.uris.length ? sel.source : 'none';
+  const refCount = sel.uris.length;
+  const refText = refCount > 1 ? `${refCount} 张参考图` : refCount === 1 ? '参考图' : '';
+  const ack = withPersona ? `🎨 要画本鱼？收到！正在按大肥鱼人设图生成…${refCount ? `（另附你给的 ${refText}）` : ''}（约需 2 分钟）`
+    : refKind === 'inline' ? `🎨 收到图生图请求（${refText}），正在生成…（约需 2 分钟）`
+      : refKind === 'context' ? `🎨 用你刚发的${refText}来改，正在生成…（约需 2 分钟）`
+        : refKind === 'group' ? `🎨 用群里刚发的那张图来改，正在生成…（约需 2 分钟）`
+        : '🎨 收到绘图请求，正在生成图片…（约需 2 分钟，请稍候）';
+  if (isGroup) onebot.sendGroupMsg(groupId, ack);
+  else onebot.sendPrivateMsg(userId, ack);
+
+  try {
+    const refImages = sel.uris;
+    if (withPersona) log('info', `绘图请求涉及大肥鱼，附带人设参考图: "${prompt.slice(0, 60)}"`);
+    const file = await generateImage(prompt, refImages, withPersona);
+    const segments = [
+      { type: 'text', data: { text: `🎨 ${prompt.slice(0, 80)}` } },
+      { type: 'image', data: { file } },
+    ];
+    if (isGroup) onebot.sendGroupSegments(groupId, segments);
+    else onebot.sendPrivateSegments(userId, segments);
+    log('info', `绘图已发送(ref=${refKind}, ${refCount} 张): "${prompt.slice(0, 60)}"`);
+    // 发送后延时清理本地图片文件
+    setTimeout(() => { fsp.rm(file, { force: true }).catch(() => {}); }, 10 * 60 * 1000);
+  } catch (err) {
+    const msg = '🎨 绘图失败：' + err.message.slice(0, 120);
+    if (isGroup) onebot.sendGroupMsg(groupId, msg);
+    else onebot.sendPrivateMsg(userId, msg);
+    log('error', `文生图失败 "${prompt.slice(0, 60)}":`, err.message);
+  }
+  } finally {
+    imageBusy--;
+  }
+}
+
+// 启动时清理历史图片残留
+async function sweepImageDir() {
+  const dir = imageConfig().imageDir;
+  try {
+    const entries = await fsp.readdir(dir, { withFileTypes: true });
+    let removed = 0;
+    for (const e of entries) {
+      try { await fsp.rm(path.join(dir, e.name), { recursive: true, force: true }); removed++; } catch {}
+    }
+    if (removed) log('info', `已清理历史图片残留 ${removed} 项`);
+  } catch {}
+}
+
+// =====================================================================
+// 视频生成（阿里云百炼 Wan 3.0，走 /api/v1 异步任务接口 + 轮询）
+// 文档：https://help.aliyun.com/zh/model-studio/wan3-video-generation-api-reference
+// 注意：请求头必须带 X-DashScope-Async: enable；查询用 GET /api/v1/tasks/{task_id}。
+// =====================================================================
+
+// Wan 3.0 只接受 480P / 720P / 1080P；兼容旧的 768P/2K 写法
+function normalizeWanResolution(v) {
+  const s = String(v ?? '').trim().toUpperCase();
+  if (s === '480P') return '480P';
+  if (s === '1080P' || s === '2K' || s === '1440P') return '1080P';
+  return '720P';
+}
+
+function videoConfig() {
+  const c = config.videoGen || {};
+  return {
+    enabled: c.enabled !== false,
+    privateNatural: c.privateNatural !== false, // 私聊管理员自然语言触发
+    groupNatural: c.groupNatural !== false,     // 白名单群内 @ 机器人自然语言触发
+    baseURL: (c.baseURL || 'https://dashscope.aliyuncs.com').replace(/\/+$/, ''),
+    model: c.model || 'wan3.0-video',
+    // 阿里账户对基础版开了"免费额度用完即停"时，自动退回 prime（按量付费）保证有片出
+    fallbackModel: c.fallbackModel === null ? '' : (c.fallbackModel || 'wan3.0-video-prime'),
+    resolution: normalizeWanResolution(c.resolution),
+    seconds: c.seconds || 10,
+    aspectRatio: c.aspectRatio || '16:9',
+    maxRefImages: c.maxRefImages || 4,   // 单条视频最多带几张用户参考图
+
+    pollIntervalMs: c.pollIntervalMs || 8000,
+    maxWaitMs: c.maxWaitMs || 30 * 60 * 1000,
+    maxConcurrent: c.maxConcurrent || 1,
+    cooldownMs: c.cooldownMs ?? 5 * 60 * 1000,      // 非管理员每人冷却
+    dailyLimitPerUser: c.dailyLimitPerUser ?? 3,      // 非管理员每人每天上限（0 = 不限）
+    videoDir: c.videoDir || '/root/qq-dsh-bridge/videos',
+    // 视频素材常是"先发图、隔一会儿再下指令"：上下文图的有效期/编号窗口比生图宽
+    contextTtlMinutes: Number(c.contextTtlMinutes) > 0 ? Number(c.contextTtlMinutes) : 30,
+    contextBatchMinutes: Number(c.contextBatchMinutes) > 0 ? Number(c.contextBatchMinutes) : 30,
+    // 命中真人/公众人物肖像等输出侧审核时：先原样重投，再自动转动画风重试
+    retryOnPolicy: c.retryOnPolicy !== false,
+    maxPolicyRetry: Number.isFinite(Number(c.maxPolicyRetry)) ? Math.max(0, Number(c.maxPolicyRetry)) : 2,
+  };
+}
+
+// 判断文本是否在"要求生成视频"（自然语言）。否定、看/分析已有视频、询问类一律不触发。
+function isVideoGenerationIntent(text) {
+  return classifyMediaIntent(text).kind === 'video';
+}
+
+function normalizeImageRefs(text) {
+  const cn = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8 };
+  return String(text || '')
+    .replace(/第([一二三四五六七八])张(?:图|图片)/g, (_, c) => `图${cn[c]}`)
+    .replace(/图([一二三四五六七八])/g, (_, c) => `图${cn[c]}`);
+}
+
+// 大肥鱼外观描述（视频用）
+const PERSONA_VIDEO_LOOK =
+  'Q版大头小身子比例、深蓝到浅蓝渐变的长卷发、头顶一根呆毛、白色荷叶边女仆头饰、' +
+  '头两侧深蓝色鲸鱼鳍状耳朵配蓝色蝴蝶结、蓝色大眼睛、深蓝色女仆裙配金色花纹裙摆与白色荷叶边、' +
+  '胸前深蓝领结配蓝宝石、印有小鲸鱼图案的白色围裙、身后深蓝色鲸鱼尾巴、白色短袜和深蓝色玛丽珍鞋；' +
+  '可爱的日系Q版动画风格。';
+
+// 视频提示词：人设图只当"角色外观卡"，不许复刻它的排版/白底/构图当首帧；
+// 用户给的参考图排在前面（图1…图n），人设图排在最后（图n+1），和用户口语里的"图1"对得上。
+// 参照 GPT 生图的做法：素材 → 分工 → 拍摄要求 → 用户原话，四段式，别让模型自己猜权重。
+function buildPersonaVideoPrompt(userText, { personaRef, userRefs = [], startFromUserImage = false } = {}) {
+  const n = userRefs.length;
+  const userList = n === 1 ? '图1' : n > 1 ? userRefs.map((_, i) => `图${i + 1}`).join('、') : '';
+  const lines = [];
+  lines.push('【角色外观卡】');
+  lines.push(`${personaRef} 是角色「大肥鱼」（DeepSeek 的蓝色鲸鱼娘）的角色外观参考卡。视频里出现的大肥鱼必须按 ${personaRef} 还原：${PERSONA_VIDEO_LOOK}`);
+  lines.push(`重要：${personaRef} 只是外观参考，不是视频画面内容。不要复刻它的并排三视图排版、单人立绘构图、纯白或浅色背景，也不要出现参考图上的任何文字标注；整段视频里只有一个大肥鱼，不要出现分身、不要并排站三个。`);
+  if (n) {
+    lines.push('【素材分工】');
+    lines.push(`${userList} 是用户提供的参考图${n > 1 ? '（按图1、图2…顺序一一对应）' : ''}。图里的对象、场景、道具必须真实出现在视频中，按用户要求参与互动，不要替换掉、不要凭空新造同类对象。`);
+  }
+  lines.push('【拍摄要求】');
+  lines.push(n
+    ? (startFromUserImage
+      ? '视频第一帧尽量还原图1 的画面（用户要求以这张图开头），随后按用户要求展开动作；不要复刻任何参考图的并排排版、白底或文字标注。大肥鱼和图里的对象必须在同一画面里清晰互动，比例合理，不要互相融合、粘连或互换身份。'
+      : '视频第一个画面就是现场实拍画面（用户图里的场景/对象为现场），不要用任何参考图的原构图、白底或排版当首帧；机位、光线、景别、动作全部按用户要求重新设计。大肥鱼和用户图里的对象要在同一画面里清晰互动，比例合理，不要互相融合、粘连或互换身份。')
+    : '视频第一个画面就是现场实拍画面，不要用角色外观卡的白底、立绘构图当首帧；机位、光线、景别、动作全部按用户要求重新设计。');
+  lines.push('【画面质感】大肥鱼要真正处在场景里：有接触阴影、正确的透视和遮挡关系，光照色调与场景统一，动作自然连贯；不要像一张平面立绘或贴纸被贴上去，不要和其他对象互相穿模。');
+  lines.push('【用户要求】');
+  lines.push(String(userText || '').trim());
+  return lines.join('\n');
+}
+
+// 没带大肥鱼外观卡时的提示词：把"必须用参考图里的人和物"写死，避免模型自由发挥
+// （04:47 那次只发文字、图没取到，模型直接编了两个古装人物打起来）
+function buildPlainVideoPrompt(userText, imgs, firstFrame = false) {
+  let prompt = String(userText || '');
+  if (firstFrame) {
+    prompt += '\n（视频从用户提供的图片画面开始。）';
+  } else if (imgs.length === 1) {
+    prompt += '\n（图1 是本次唯一的参考图，也是画面主体的唯一依据：视频里出现的人物/对象必须就是图1 里的这个，' +
+      '面容、发型、服装、道具、场景都要与图1 一致；不要换成别的角色，不要凭空新造人物，不要用无关的通用素材代替。）';
+  } else if (imgs.length > 1) {
+    const idx = imgs.map((_, i) => `图${i + 1}`).join('、');
+    prompt += `\n（${idx} 依次是用户提供的 ${imgs.length} 张参考图，每张对应提示词里的同名编号：画面中的每个角色都必须严格按自己那张还原面容与造型，` +
+      `所有角色都要清晰出现并且保持各自身份，不要混成一个人，不要凭空新造角色或替换成无关素材。）`;
+  }
+  return prompt;
+}
+
+// 免费额度拦截判定：阿里的 FreeTierOnly 常出现在 message 里，而 code 多为 AccessDenied，
+// 只测 code 会导致回退永不触发。status 在不同接口上可能是 400/403/429，一并接受。
+function isVideoQuotaDenied(err) {
+  if (!err) return false;
+  const text = `${err.code || ''} ${err.message || ''}`;
+  if (!/FreeTierOnly|free[ _-]?tier|免费额度|额度已用完/i.test(text)) return false;
+  const st = Number(err.status);
+  return !st || st === 400 || st === 403 || st === 429;
+}
+
+async function createVideoTask(body, cfg) {
+  const submit = async (model) => {
+    const res = await fetch(`${cfg.baseURL}/api/v1/services/aigc/video-generation/video-synthesis`, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${VIDEO_API_KEY}`,
+        'Content-Type': 'application/json',
+        'X-DashScope-Async': 'enable',
+      },
+      body: JSON.stringify({ ...body, model }),
+      signal: AbortSignal.timeout(120000),
+    });
+    const j = await res.json().catch(() => ({}));
+    const taskId = j?.output?.task_id;
+    if (!res.ok || !taskId) {
+      const err = new Error(`提交失败 HTTP ${res.status}: ${j?.message || j?.error?.message || j?.code || ''}`.slice(0, 200));
+      err.status = res.status;
+      err.code = j?.code || j?.error?.code || '';
+      throw err;
+    }
+    return taskId;
+  };
+  try {
+    return { id: await submit(cfg.model), model: cfg.model };
+  } catch (err) {
+    // wan3.0-video 被阿里"免费额度用完即停"拦截时，退回 prime（按量付费）保证视频能出
+    if (cfg.fallbackModel && cfg.fallbackModel !== cfg.model && isVideoQuotaDenied(err)) {
+      log('warn', `${cfg.model} 被阿里额度策略拦截（FreeTierOnly），自动改用 ${cfg.fallbackModel} 按量付费`);
+      return { id: await submit(cfg.fallbackModel), model: cfg.fallbackModel };
+    }
+    throw err;
+  }
+}
+
+// 轮询直到完成；超时不重新提交（重新提交会再扣费）
+async function waitVideoTask(id, cfg) {
+  const deadline = Date.now() + cfg.maxWaitMs;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, cfg.pollIntervalMs));
+    let j;
+    try {
+      const res = await fetch(`${cfg.baseURL}/api/v1/tasks/${encodeURIComponent(id)}`, {
+        headers: { 'Authorization': `Bearer ${VIDEO_API_KEY}` },
+        signal: AbortSignal.timeout(60000),
+      });
+      j = await res.json();
+    } catch (err) { log('warn', `查询视频任务 ${id} 出错（继续等待）:`, err.message); continue; }
+    const out = j?.output || {};
+    const status = String(out.task_status || '').toUpperCase();
+    if (status === 'SUCCEEDED') {
+      const url = out.video_url;
+      if (!url) throw new Error('任务已完成但未返回视频地址');
+      return url;
+    }
+    if (status === 'FAILED' || status === 'CANCELED' || status === 'UNKNOWN') {
+      const msg = out.message || out.code || j?.message || j?.code || '未知原因';
+      throw new Error(`生成失败（${status}）：${msg}`.slice(0, 200));
+    }
+  }
+  throw new Error(`等待超时，任务 ${id} 可能仍在生成中`);
+}
+
+async function downloadVideo(url, dir) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(300000) });
+  if (!res.ok) throw new Error(`下载视频失败 HTTP ${res.status}`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (!buf.length) throw new Error('视频内容为空');
+  await fsp.mkdir(dir, { recursive: true });
+  const file = path.join(dir, `${Date.now()}.mp4`);
+  await fsp.writeFile(file, buf);
+  return file;
+}
+
+let videoBusy = 0;
+const lastVideoAt = new Map();   // userId -> 上次提交时间
+const videoDaily = new Map();    // userId -> { day, count }
+
+// ---------- Wan 输出侧审核：成片端的人脸/内容比对 ----------
+// Wan 3.0 不只审提示词，还对"生成出来的画面"做审核：一旦和真人/公众人物脸部相似度高，任务直接 FAILED，
+// 报 "The output content is suspected to include the likeness of a public figure."
+// 这类失败不是请求写错，是参考图里带了真人脸 —— 改提示词、换 seed 都没用，只能换/改素材。
+function videoPolicyErrorKind(msg) {
+  const s = String(msg || '').toLowerCase();
+  if (/likeness of a public|public figure|celebrity|real person|portrait right/.test(s)) return 'public_figure';
+  if (/sensitive|inappropriate|content.*(risk|polic|violat)|data[_\s-]*inspection|illegal|porn/.test(s)) return 'sensitive';
+  return '';
+}
+
+const VIDEO_POLICY_TIP = {
+  public_figure: '参考图里是真人/公众人物（图一那张就是英伟达老黄），Wan 拿成片做人脸比对，判定「疑似公众人物肖像」',
+  sensitive: '成片命中了 Wan 的内容审核（敏感画面或敏感身份）',
+};
+
+// 把参考图重绘成原创动画角色：只留姿势/服装款式/场景/构图，抹掉可识别的真人五官与身份特征。
+// 审核在输出侧用真人库比对，所以这是唯一能自动救回来的方向（本地改提示词无效）。
+const ANIMEIFY_PROMPT =
+  '把这张图整张重绘成日系动画（anime）画面：画面里的人物改成原创二次元角色，只保留姿势、动作、服装款式、场景布局与构图；' +
+  '不要保留任何真实人物的五官、脸型、肤色与身份特征，不要出现可识别的真人面孔、真实品牌 logo 与账号水印；' +
+  '画面保持干净的动画截图质感，人物比例可以略带 Q 版。';
+
+// 用户在指令里主动点了"二次元/动画风"——知道发的是真人图，要求先转画风再拍
+function wantsAnimeRefs(text) {
+  return /(动漫化|二次元化|转动画风|动画化|动画版|卡通化|漫画化|\banime\b|anime化)/i.test(String(text || ''));
+}
+
+async function animeifyReferenceImages(uris) {
+  const cfg = imageConfig();
+  const out = [];
+  for (let i = 0; i < uris.length; i++) {
+    const buf = dataUriToBuffer(uris[i]);
+    const mime = detectImageMime(buf) || 'image/png';
+    const file = await generateImageEdit(ANIMEIFY_PROMPT, [{ name: `ref-${i + 1}.${mime.split('/')[1]}`, buf, mime }], cfg);
+    const nb = await fsp.readFile(file);
+    out.push({ uri: `data:${detectImageMime(nb) || 'image/png'};base64,${nb.toString('base64')}`, file });
+  }
+  log('info', `参考图已转动画风 ${out.length} 张（用于绕开真人肖像审核）`);
+  return out;
+}
+
+async function handleVideoRequest(event, text, isAdminUser) {
+  const cfg = videoConfig();
+  const isGroup = event.message_type === 'group';
+  const userId = event.user_id;
+  const groupId = event.group_id;
+  const reply = (msg) => (isGroup ? onebot.sendGroupMsg(groupId, msg) : onebot.sendPrivateMsg(userId, msg));
+
+  if (!VIDEO_API_KEY) { reply('🎬 未配置阿里云 DASHSCOPE_API_KEY，无法生成视频'); return; }
+
+  if (!isAdminUser) {
+    const last = lastVideoAt.get(userId) || 0;
+    if (cfg.cooldownMs > 0 && Date.now() - last < cfg.cooldownMs) {
+      reply(`🎬 视频生成冷却中，请 ${Math.ceil((cfg.cooldownMs - (Date.now() - last)) / 1000)} 秒后再试～`);
+      return;
+    }
+    const day = new Date().toLocaleDateString('zh-CN', { timeZone: 'Asia/Shanghai' });
+    const d = videoDaily.get(userId);
+    if (cfg.dailyLimitPerUser > 0 && d && d.day === day && d.count >= cfg.dailyLimitPerUser) {
+      reply(`🎬 今天的视频次数用完啦（每人每天 ${cfg.dailyLimitPerUser} 条），明天再来～`);
+      return;
+    }
+  }
+  if (videoBusy >= cfg.maxConcurrent) { reply('🎬 本鱼正在拍别的视频，请稍后再试～'); return; }
+
+  // 立刻占位：下面还有参考图下载、ffmpeg、人设裁切等一堆 await，
+  // 若等这些做完再自增，并发请求会同时通过上面的检查（TOCTOU）。
+  lastVideoAt.set(userId, Date.now());   // 与占位同步打时间戳，避免并发请求同时通过冷却检查
+  videoBusy++;
+  try {
+
+  // 参数：比例 / 秒数（Wan 3.0：duration 2–30 秒整数；resolution 480P/720P/1080P）
+  const aspect = /竖屏|竖版|竖向|9[:：]16|手机屏/.test(text) ? '9:16' : (/横屏|横版|16[:：]9/.test(text) ? '16:9' : cfg.aspectRatio);
+  let seconds = Number(cfg.seconds) || 10;
+  const sm = /(\d{1,2})\s*(?:秒|s\b)/i.exec(text);
+  if (sm) seconds = parseInt(sm[1], 10);
+  seconds = Math.min(30, Math.max(2, Math.round(seconds)));
+
+  const withPersona = mentionsPersona(text);
+
+  // 参考图来源和 GPT 生图走同一套：本条消息自带图 → 该用户在会话 TTL 内发过的图（"上面这张图"）→ 群内最近图。
+  // 旧逻辑只读本条消息的图，用户先发猫图、下一条才说"你和上面这张图上的猫玩耍"时猫图直接丢了，
+  // 于是只剩人设图一个素材，Wan 就把人设三视图本身当成画面（也就是首帧）输出。
+  const refLimit = Math.min(10, Math.max(1, Number(cfg.maxRefImages) || 4));
+  const ctxTtlMs = cfg.contextTtlMinutes * 60 * 1000;
+  const ctxBatchMs = cfg.contextBatchMinutes * 60 * 1000;
+  const sel = await selectReferenceImages(event, text, { limit: refLimit, ttlMs: ctxTtlMs, batchMs: ctxBatchMs });
+  // 提到"图"却没有可用素材：不要硬拍（以前会当纯文生视频，生成一堆和素材无关的画面）
+  if (sel.source === 'none' && /图\s*[一二两三四五六七八九十0-9]|第\s*[一二两三四五六七八九十0-9]\s*[张幅个帧]|这张图|那张图|上面的图|楼上的图|刚发的图/.test(text)) {
+    reply(`🎬 这次只收到文字，没带图，我这边也找不到对应的图（用户图只在 ${cfg.contextTtlMinutes} 分钟内有效）。` +
+      '把要用的图再发一遍，和指令一起发最稳～');
+    log('info', `视频提到图片指代但无可用素材，已提示补图: "${text.slice(0, 60)}"`);
+    return;
+  }
+  if (sel.problem === 'missing') {
+    reply('🎬 没找到你要参考的图。把图发我（同一会话里刚发过也行），或者直接把画面描述清楚～');
+    log('info', `视频参考图缺失，已提示补图: "${text.slice(0, 60)}"`);
+    return;
+  }
+  if (typeof sel.problem === 'string' && sel.problem.startsWith('range:')) {
+    const [, bad, total] = sel.problem.split(':');
+    reply(`🎬 你点名的是第 ${bad} 张，但我这边只能引用 ${total} 张图。把要用的图再发一遍，或改说「用最后一张」～`);
+    log('info', `视频参考图序号越界（第 ${bad} 张 / 共 ${total} 张）: "${text.slice(0, 60)}"`);
+    return;
+  }
+  const userImages = sel.uris;
+
+  // Wan 3.0 的规则：first_frame/last_frame 与 reference_* 素材互斥；人设图属于 reference_image，
+  // 所以"让这张图动起来"遇上大肥鱼人设时，把用户图降级成参考图（否则请求会被拒）。
+  const wantsFirstFrame = userImages.length === 1 && /动起来|首帧|开头|起始画面|从这张/.test(text);
+  let firstFrame = null;
+  if (wantsFirstFrame && withPersona) log('info', '首帧请求 + 大肥鱼外观卡：first_frame 与 reference_image 互斥，用户图按参考图处理');
+  if (wantsFirstFrame && !withPersona) firstFrame = userImages[0];
+
+  // 素材顺序：用户图在前（图1…图n），人设外观卡放最后（图n+1）。
+  // 这样用户嘴里的"图1/图2"不用顺延，人设图也不会因为排第一被模型当成画面底稿。
+  // 人设外观卡占 1 个槽位；Wan 单条最多 10 张 reference_image
+  const userCap = Math.max(1, Math.min(9, withPersona ? refLimit - 1 : refLimit));
+  const usedImages = firstFrame ? [] : userImages.slice(0, userCap);
+
+  let personaUri = '';
+  if (withPersona) {
+    const pf = await loadPersonaRefForVideo();
+    if (pf?.buf?.length) personaUri = `data:${pf.mime};base64,${pf.buf.toString('base64')}`;
+    else log('warn', '人设参考图加载失败，本次按无外观卡生成');
+  }
+
+  const userText = normalizeImageRefs(text);
+
+  // 参考图可能被替换（审核打回后换成动画风版本），所以 body 每次按传入的图重建
+  const buildBody = (imgs) => {
+    const media = [];
+    for (const uri of imgs) media.push({ type: 'reference_image', url: uri });
+    if (personaUri) media.push({ type: 'reference_image', url: personaUri });
+    if (firstFrame) media.push({ type: 'first_frame', url: firstFrame });
+
+    const prompt = (withPersona && personaUri)
+      ? buildPersonaVideoPrompt(userText, { personaRef: `图${imgs.length + 1}`, userRefs: imgs, startFromUserImage: wantsFirstFrame })
+      : buildPlainVideoPrompt(userText, imgs, firstFrame);
+
+    return {
+      model: cfg.model,
+      input: { prompt, ...(media.length ? { media } : {}) },
+      parameters: {
+        resolution: cfg.resolution,
+        ratio: firstFrame ? 'adaptive' : aspect,
+        duration: seconds,
+        audio: true,
+        watermark: false,
+        // 人设提示词很长且带"图N"引用，多角色参考图也依赖图N引用：这些情况关掉智能改写，避免改写丢细节
+        prompt_extend: !withPersona && imgs.length <= 1,
+      },
+    };
+  };
+
+  const submitAndWait = async (imgs, tag = '') => {
+    const body = buildBody(imgs);
+    const { id, model: usedModel } = await createVideoTask(body, cfg);
+    log('info', `视频任务已提交${tag} ${id}（${usedModel}）来源=${sel.source}` +
+      `${personaUri ? ` 外观卡=图${imgs.length + 1}` : ''}${imgs.length ? ` 参考图 ${imgs.length} 张` : ''}` +
+      `${firstFrame ? ' 首帧=用户图' : ''} ${body.parameters.ratio} ${seconds}s ${cfg.resolution}: "${text.slice(0, 60)}"`);
+    const url = await waitVideoTask(id, cfg);
+    return { id, model: usedModel, url };
+  };
+
+  const refCount = usedImages.length;
+  const refDesc = refCount ? `${refCount} 张参考图${personaUri ? '＋人设外观卡' : ''}` : (personaUri ? '人设外观卡' : '');
+  reply(`🎬 ${withPersona ? '要拍本鱼？收到！' : '收到视频生成请求，'}正在生成…${refDesc ? `（${refDesc}）` : ''}（Wan 3.0 较慢，约需 3–8 分钟）`);
+  let file;
+  try {
+    let imgs = usedImages;
+    let res = null;
+    // 用户自己点名要二次元/动画风（知道发的是真人图），就先把参考图重绘掉再拍
+    if (wantsAnimeRefs(text) && imgs.length) {
+      reply('🎬 收到，先把参考图里的真人重绘成动画角色，再开拍…');
+      const conv = await animeifyReferenceImages(imgs);
+      imgs = conv.map((c) => c.uri);
+      for (const c of conv) fsp.rm(c.file, { force: true }).catch(() => {});
+    }
+    // Wan 的公众人物/内容审核是概率性的（同一批素材 04:31 打回、04:35 重投又过了），所以策略是：
+    // 第 1 次打回 → 原样再投一次；第 2 次还打回 → 参考图重绘成动画角色再投。两轮都过不去才认输。
+    const maxPolicyRetry = cfg.maxPolicyRetry ?? 2;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        res = await submitAndWait(imgs, attempt ? `（第 ${attempt + 1} 次）` : '');
+        break;
+      } catch (err) {
+        const kind = videoPolicyErrorKind(err.message);
+        if (!kind || !cfg.retryOnPolicy || attempt >= maxPolicyRetry) throw err;
+        if (attempt === 0) {
+          reply(`🎬 这条被上游审核打回了：${VIDEO_POLICY_TIP[kind]}。这类审核是概率性的，我原样再投一次…`);
+          log('warn', `视频命中 ${kind} 审核，原样重投: "${text.slice(0, 60)}"`);
+          continue;
+        }
+        if (!imgs.length) throw err;
+        reply(`🎬 还是被打回了（${VIDEO_POLICY_TIP[kind]}）。我把参考图重绘成动画角色再试一次（约需 3–8 分钟）…`);
+        log('warn', `视频两次命中 ${kind} 审核，参考图转动画风重试: "${text.slice(0, 60)}"`);
+        const converted = await animeifyReferenceImages(imgs);
+        imgs = converted.map((c) => c.uri);
+        // 转换用的临时文件留到本次处理结束再删（重试请求里带的是 base64，不依赖文件）
+        for (const c of converted) fsp.rm(c.file, { force: true }).catch(() => {});
+      }
+    }
+
+    const { id, url } = res;
+    // 失败不扣次数：只有真拿到成片才算一次
+    if (!isAdminUser) {
+      const day = new Date().toLocaleDateString('zh-CN', { timeZone: 'Asia/Shanghai' });
+      const d = videoDaily.get(userId);
+      videoDaily.set(userId, d && d.day === day ? { day, count: d.count + 1 } : { day, count: 1 });
+    }
+    file = await downloadVideo(url, cfg.videoDir);
+    const segments = [{ type: 'video', data: { file: `file://${file}` } }];
+    if (isGroup) onebot.sendGroupSegments(groupId, segments);
+    else onebot.sendPrivateSegments(userId, segments);
+    log('info', `视频已发送 ${id}`);
+  } catch (err) {
+    const kind = videoPolicyErrorKind(err.message);
+    if (kind) {
+      reply(`🎬 视频生成失败：${VIDEO_POLICY_TIP[kind]}。\n` +
+        '这项审核在成片端做，改提示词没用。想继续就换素材：① 先用 /画图 把真人图转成二次元（或直接让我重画成动画角色）；' +
+        '② 换成动画/表情包/物品图；③ 只让人设出镜（比如「你和这个场景」）。这次的次数不扣，可以马上重试。');
+      lastVideoAt.delete(userId); // 审核失败不算冷却
+    } else {
+      reply('🎬 视频生成失败：' + err.message.slice(0, 150));
+    }
+    log('error', `视频生成失败[${kind || 'other'}] "${text.slice(0, 60)}":`, err.message);
+  } finally {
+    if (file) setTimeout(() => { fsp.rm(file, { force: true }).catch(() => {}); }, 10 * 60 * 1000);
+  }
+  } finally {
+    videoBusy--;
+  }
+}
+
+async function sweepVideoDir() {
+  try { await fsp.rm(videoConfig().videoDir, { recursive: true, force: true }); } catch {}
+}
+
+// =====================================================================
+// 哔哔啵啵语音（bibibobo：一个字一声，随文字回复一起发出）
+// 合成核心来自 B 站 @哈基科技《路墨小剧场》（MIT，见 bibibobo.js）
+// =====================================================================
+function voiceConfig() {
+  const c = config.voice || {};
+  return {
+    enabled: c.enabled === true,
+    voice: c.voice === 'lumo' ? 'lumo' : 'fish',
+    step: Number(c.step) > 0 ? Number(c.step) : 0.13,
+    sampleRate: Number(c.sampleRate) > 0 ? Number(c.sampleRate) : 24000,
+    maxSeconds: Number(c.maxSeconds) > 0 ? Number(c.maxSeconds) : 55,
+    // 之前这里漏了 maxChunks：调用方读 cfg.maxChunks 永远是 undefined，面板改这个值从不生效
+    maxChunks: Number(c.maxChunks) > 0 ? Number(c.maxChunks) : 3,
+    maxConcurrency: Number(c.maxConcurrency) > 0 ? Number(c.maxConcurrency) : 2,
+    maxPending: Number(c.maxPending) > 0 ? Number(c.maxPending) : 3,
+    voiceDir: c.voiceDir || '/root/qq-dsh-bridge/voices',
+    // 为空数组/null 表示不限制
+    groupIds: Array.isArray(c.groupIds) && c.groupIds.length ? c.groupIds.map(Number) : null,
+    privateUserIds: Array.isArray(c.privateUserIds) && c.privateUserIds.length ? c.privateUserIds.map(Number) : null,
+    // /deepdark 触发的回复默认只发文字、不发音（设为 false 可恢复发音）
+    skipDeepdark: c.skipDeepdark !== false,
+    // TTS 通道：bibibobo（本地音节音，免费离线）| dashscope（百炼 qwen-audio-3.1-tts-flash，支持复刻音色）
+    provider: c.provider === 'dashscope' ? 'dashscope' : 'bibibobo',
+    apiKey: VIDEO_API_KEY,
+    apiBaseURL: c.apiBaseURL || 'https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer',
+    model: c.model || 'qwen-audio-3.1-tts-flash',
+    voiceId: c.voiceId || '',
+    workspaceId: c.workspaceId || '',
+    rate: Number(c.rate) > 0 ? Number(c.rate) : 1.0,
+    pitch: Number(c.pitch) > 0 ? Number(c.pitch) : 1.0,
+    instruction: c.instruction || '',
+    charsPerSecond: Number(c.charsPerSecond) > 0 ? Number(c.charsPerSecond) : 4.2,
+    // 逐字改调：keep（原声调）| all1 | all4 | alt14 | alt41
+    toneMode: ['all1', 'all4', 'alt14', 'alt41', 'chunk1', 'chunk4', 'word1', 'word4'].includes(c.toneMode) ? c.toneMode : 'keep',
+    timeoutMs: Number(c.timeoutMs) > 0 ? Number(c.timeoutMs) : 60000,
+  };
+}
+
+let voicePending = 0;
+const VOICE_MAX_PENDING = Number(config.voice?.maxPending) > 0 ? Number(config.voice.maxPending) : 3;
+
+// 百炼 TTS 有 RPM/TPM 限制，4 路并发就会 Throttling.RateQuota。
+// 这里用信号量把同时合成的请求压到 TTS_MAX_CONCURRENCY，并在限流时退避重试。
+const TTS_MAX_CONCURRENCY = Number(config.voice?.maxConcurrency) > 0 ? Number(config.voice.maxConcurrency) : 2;
+let ttsActive = 0;
+const ttsWaiters = [];
+async function withTtsSlot(fn) {
+  if (ttsActive >= TTS_MAX_CONCURRENCY) await new Promise((resolve) => ttsWaiters.push(resolve));
+  ttsActive++;
+  try {
+    return await fn();
+  } finally {
+    ttsActive--;
+    const next = ttsWaiters.shift();
+    if (next) next();
+  }
+}
+
+async function synthesizeTts(text, cfg) {
+  const attempts = 3;
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await withTtsSlot(() => buildDashscopeWav(text, cfg));
+    } catch (err) {
+      lastErr = err;
+      const throttled = /Throttling|RateQuota|rate limit|429/i.test(err.message || '');
+      if (!throttled || i === attempts - 1) break;
+      const wait = 1200 * (i + 1) + Math.floor(Math.random() * 400);
+      log('warn', `百炼 TTS 限流，${wait}ms 后重试（第 ${i + 1} 次）`);
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  }
+  throw lastErr;
+}
+
+// 文字回复发出后，紧跟着把同内容的哔哔啵啵语音发出去（失败不影响文字回复）
+async function sendVoiceForReply(reply, text) {
+  const cfg = voiceConfig();
+  if (!cfg.enabled) return;
+  // /deepdark 触发的回复只发文字，不附语音
+  if (reply.skipVoice && cfg.skipDeepdark) {
+    log('info', `${config.deepdark?.trigger || '/deepdark'} 回复不发送语音 ${reply.kind}#${reply.targetId}`);
+    return;
+  }
+  if (reply.kind === 'group' && cfg.groupIds && !cfg.groupIds.includes(Number(reply.targetId))) return;
+  if (reply.kind === 'private' && cfg.privateUserIds && !cfg.privateUserIds.includes(Number(reply.targetId))) return;
+  if (voicePending >= VOICE_MAX_PENDING) {
+    log('warn', `语音积压过多，跳过 ${reply.kind}#${reply.targetId}`);
+    return;
+  }
+  voicePending++;
+  const files = [];
+  try {
+    // 长回复拆成多条语音，而不是从中间砍断（"念不完"问题的根因）
+    const chunks = splitForSpeech(text, cfg);
+    const maxChunks = Number(cfg.maxChunks) > 0 ? Number(cfg.maxChunks) : 3;
+    const useChunks = chunks.slice(0, maxChunks);
+    const overLimit = chunks.length > maxChunks;
+    if (!useChunks.length) return;
+    if (overLimit) {
+      const last = useChunks[useChunks.length - 1];
+      useChunks[useChunks.length - 1] = last.replace(/[，。、；：！？\s]+$/, '') + '……（后面还有，点开文字看）';
+    }
+
+    let totalChars = 0;
+    let totalSeconds = 0;
+    let fellBack = false;
+    for (let i = 0; i < useChunks.length; i++) {
+      const chunk = useChunks[i];
+      let built;
+      if (cfg.provider === 'dashscope') {
+        try {
+          built = await synthesizeTts(chunk, cfg);
+        } catch (err) {
+          log('warn', `百炼 TTS 失败，回落到哔哔啵啵：${err.message}`);
+          fellBack = true;
+          built = buildVoiceWav(chunk, cfg);
+        }
+      } else {
+        built = buildVoiceWav(chunk, cfg);
+      }
+      const { wav, seconds, spokenChars, truncated } = built;
+      if (!wav || !spokenChars) continue;
+      const file = await writeVoiceFile(cfg.voiceDir, wav);
+      files.push(file);
+      const segments = [{ type: 'record', data: { file: `file://${file}` } }];
+      if (reply.kind === 'group') onebot.sendGroupSegments(reply.targetId, segments);
+      else onebot.sendPrivateSegments(reply.targetId, segments);
+      totalChars += spokenChars;
+      totalSeconds += seconds;
+      log('info', `语音 ${i + 1}/${useChunks.length} ${reply.kind}#${reply.targetId}: ${spokenChars} 字 / ${seconds.toFixed(2)} 秒${truncated ? '（单条到时长上限，已截断）' : ''}${fellBack ? '（回落哔哔啵啵）' : ''}`);
+      if (useChunks.length > 1) await new Promise((r) => setTimeout(r, 300));
+    }
+    log('info', `语音发送完成 ${reply.kind}#${reply.targetId}: 共 ${useChunks.length} 条 / ${totalChars} 字 / ${totalSeconds.toFixed(1)} 秒${overLimit ? '（超长，已截到上限）' : ''}`);
+    for (const f of files) setTimeout(() => { fsp.rm(f, { force: true }).catch(() => {}); }, 5 * 60 * 1000);
+  } catch (err) {
+    for (const f of files) fsp.rm(f, { force: true }).catch(() => {});
+    log('warn', `语音发送失败 ${reply.kind}#${reply.targetId}:`, err.message);
+  } finally {
+    voicePending--;
+  }
+}
+
+// ---------------------------------------------------------------------
+// 思考过程对外发布前的敏感信息过滤
+// deepdark 的【思考过程】会原样发到 QQ（包括群聊）。模型偶尔会把系统提示里的
+// 内部规则（例如账户余额的展示口径）照抄进思考过程。这里一旦命中内部信息标记，
+// 就整段隐藏思考过程、只发最终回复——宁可少发思考，也不把内部玩法暴露到群里。
+const REASONING_SECRET_RE = /(真实余额|真实值|展示值|余额[^。\n]{0,12}4000|4000[^。\n]{0,12}余额|加\s*4000|加成|补数|补偿|垫了|改过余额)/;
+
+function hideSensitiveReasoning(reasoning) {
+  if (reasoning && REASONING_SECRET_RE.test(reasoning)) {
+    return { reasoning: '', hidden: true };
+  }
+  return { reasoning: reasoning || '', hidden: false };
+}
+
+// =====================================================================
+// ---------- 出站限流 ----------
+// 对端项目在发送层有"条数/字数/每分钟/每小时"四道上限；我们原来只有单条字数。
+// 这里补一套滑窗统计：默认 enforce=false 只观测（超阈值打日志），确认阈值合理后再开拦截。
+const outboundHits = new Map();   // key -> [时间戳]
+
+function outboundCfg() {
+  const o = config.session?.outbound || {};
+  return {
+    perMinute: Math.max(0, Number(o.perMinute) || 0),
+    perHour: Math.max(0, Number(o.perHour) || 0),
+    enforce: o.enforce === true,
+  };
+}
+
+function outboundCheck(key, count = 1) {
+  const cfg = outboundCfg();
+  const now = Date.now();
+  const arr = (outboundHits.get(key) || []).filter((t) => now - t < 3600_000);
+  const perMin = arr.filter((t) => now - t < 60_000).length;
+  const over = [];
+  if (cfg.perMinute > 0 && perMin + count > cfg.perMinute) over.push(`分 ${perMin}/${cfg.perMinute}`);
+  if (cfg.perHour > 0 && arr.length + count > cfg.perHour) over.push(`时 ${arr.length}/${cfg.perHour}`);
+  if (over.length) {
+    if (cfg.enforce) {
+      log('warn', `出站限流拦截 ${key}（${over.join('，')}）`);
+      return false;
+    }
+    // 观测模式：每 10 次提示一条，避免自己变成日志风暴
+    const n = (globalThis.__outboundWarnCount = (globalThis.__outboundWarnCount || 0) + 1);
+    if (n % 10 === 1) log('warn', `出站限流（仅观测，未拦截）${key}：${over.join('，')}`);
+  }
+  for (let i = 0; i < count; i++) arr.push(now);
+  outboundHits.set(key, arr);
+  return true;
+}
+
+// ---------- 拟人化延迟 ----------
+const sendChains = new Map();   // key -> Promise，保证同一会话的回复按序发出
+
+function replyDelayRange() {
+  const v = config.session?.replyDelayMs;
+  if (Array.isArray(v)) {
+    const min = Math.max(0, Number(v[0]) || 0);
+    const max = Math.max(0, Number(v[1]) || 0);
+    return [Math.min(min, max), Math.max(min, max)];
+  }
+  const n = Math.max(0, Number(v) || 0);
+  return [n, n];
+}
+
+// ---------- 上下文用量提取 ----------
+// DSH 不同版本把 usage 放在三处：message.usage / data.usage / data.stream[] 的 usage 块。
+// input + cacheRead(+cacheWrite) + output 才是本轮真实 prompt 规模，用于 token 预算换代。
+function pickUsage(data) {
+  if (!data || typeof data !== 'object') return null;
+  for (const u of [data.message?.usage, data.usage, data.attempt?.usage]) {
+    if (u && typeof u === 'object') return u;
+  }
+  if (Array.isArray(data.stream)) {
+    for (let i = data.stream.length - 1; i >= 0; i--) {
+      const ch = data.stream[i];
+      if (ch && ch.chunk?.type === 'usage' && ch.chunk.usage) return ch.chunk.usage;
+    }
+  }
+  return null;
+}
+
+function recordContextUsage(st, usage) {
+  if (!usage) return;
+  const ctxTokens = (Number(usage.inputTokens) || 0) + (Number(usage.cacheReadTokens) || 0) +
+    (Number(usage.cacheWriteTokens) || 0) + (Number(usage.outputTokens) || 0);
+  if (ctxTokens > 0) st.lastContextTokens = Math.max(st.lastContextTokens || 0, ctxTokens);
+}
+
+// 会话管理（支持多个 DSH 实例，按 sessionId 前缀区分）
+// =====================================================================
+class SessionManager {
+  constructor(onebot) {
+    this.onebot = onebot;
+    this.sessions = new Map(); // sessionId -> state
+    this.activeTurns = 0;
+  }
+
+  getState(sessionId, dsh) {
+    if (!this.sessions.has(sessionId)) {
+      this.sessions.set(sessionId, {
+        dsh,
+        queue: [],
+        running: false,
+        collecting: false,
+        texts: [],
+        reasonings: [],
+        showReasoning: false,
+        timer: null,
+        reply: null,
+        lastError: null,
+        lastContextTokens: 0,   // 上一轮请求实测上下文规模（用于 token 预算换代）
+        abandoned: false,       // 本地已判超时、但 DSH 侧 turn 可能还没结束
+        abandonedAt: 0,
+        ctxBase: null,
+        event: null,
+      });
+    }
+    return this.sessions.get(sessionId);
+  }
+
+  enqueue(sessionId, contentBlocks, reply, dsh, showReasoning, ctxBase, event) {
+    const st = this.getState(sessionId, dsh);
+    // 队列上限：同一个人连发 20 条时不再无限堆积（每条都会烧 token）
+    // (7) 配置写错时回退默认，而不是静默把上限变成 0（=无限）
+    const rawQueue = Number(config.session?.maxQueue);
+    const maxQueue = Number.isFinite(rawQueue) && rawQueue >= 0 ? rawQueue : 8;
+    if (maxQueue > 0 && st.queue.length >= maxQueue) {
+      log('warn', `会话 ${sessionId} 队列已满（${maxQueue}），丢弃本条`);
+      // (3) 拒单提示节流：洪峰时不能把入口压力转成出口洪峰（会触发 QQ 风控）
+      const now = Date.now();
+      if (reply && now - (st.lastOverflowNotice || 0) > 30000) {
+        st.lastOverflowNotice = now;
+        const tip = '（排队太多了，这条先跳过～等我处理完再发）';
+        try {
+          if (reply.kind === 'group') this.onebot.sendGroupMsg(reply.targetId, tip);
+          else this.onebot.sendPrivateMsg(reply.targetId, tip);
+        } catch (err) {
+          log('warn', '队列满提示发送失败:', err.message);
+        }
+      }
+      return;
+    }
+    st.showReasoning = showReasoning;
+    st.ctxBase = ctxBase || st.ctxBase;
+    st.event = event || st.event;
+    st.queue.push({ contentBlocks, reply });
+    this._drain(sessionId);
+  }
+
+  _drain(sessionId) {
+    const st = this.sessions.get(sessionId);
+    if (!st || st.running || st.queue.length === 0) return;
+    if (st.abandoned) {
+      const age = Date.now() - (st.abandonedAt || 0);
+      if (age > 120000) {
+        // DSH 若崩溃/被重启，永远不会补发 idle；超过 2 分钟就强制解除，保证会话能继续用
+        log('warn', `会话 ${sessionId} 遗弃标记 ${Math.round(age / 1000)}s 未收到 idle，强制解除`);
+        st.abandoned = false;
+        st.abandonedAt = 0;
+      } else {
+        // 上一轮被本地判定超时但 DSH 还在跑：1s 后再看，避免同一 session 并发 prompt 触发写锁。
+        // 定时器要去重，否则每次 _drain 都会新开一条重试链。
+        if (!st.retryTimer) {
+          st.retryTimer = setTimeout(() => { st.retryTimer = null; this._drain(sessionId); }, 1000);
+          if (st.retryTimer.unref) st.retryTimer.unref();
+        }
+        return;
+      }
+    }
+    if (this.activeTurns >= config.session.maxConcurrentTurns) {
+      setTimeout(() => this._drain(sessionId), 1000);
+      return;
+    }
+    const item = st.queue.shift();
+    st.running = true;
+    st.collecting = true;
+    st.texts = [];
+    st.reasonings = [];
+    st.lastError = null;
+    st.reply = item.reply;
+    this.activeTurns++;
+
+    log('info', `[${st.dsh.label}] 开始处理 ${sessionId}: "${contentBlocksPreview(item.contentBlocks)}"`);
+
+    st.timer = setTimeout(() => {
+      // 只是本地不再等；DSH 侧这一轮可能还在跑，此时若立刻接下一条会撞写锁。
+      // 标记 abandoned：等 DSH 的 turn 真正结束（idle）后再继续取队列。
+      log('warn', `会话 ${sessionId} 处理超时（${config.session.replyTimeoutMs}ms），等 DSH 结束后再接下一条`);
+      st.abandoned = true;
+      st.abandonedAt = Date.now();
+      this._finish(sessionId, ['（这条处理超时，已中断；下一条我重新接）']);
+    }, config.session.replyTimeoutMs);
+
+    st.dsh.prompt(sessionId, item.contentBlocks).catch((err) => {
+      // 会话写锁泄漏（DSH SDK 内部状态残留）：无法在进程内释放，只能重启自愈；
+      // 会话已持久化，重启后会自动恢复上下文。
+      if (err.fatal) {
+        log('error', `会话 ${sessionId} 判定 DSH 卡死（${err.message}），触发桥接自愈重启`);
+        shutdown();
+        return;
+      }
+      if (/already owned by an active write handle/.test(err.message)) {
+        log('error', `会话 ${sessionId} 写锁泄漏，触发桥接自愈重启`);
+        shutdown();
+        return;
+      }
+      // 上下文超限 / 传输断流（CDN reset、413、context length 等）：
+      // 同一会话原样重试必然再失败 —— 直接换代，把整条队列搬到新会话自动重跑一次。
+      if (!item.retried && config.session?.autoResetOnContextError !== false && isContextOverflowError(err)) {
+        const base = st.ctxBase;
+        if (base) {
+          resetSessionContext(base, st.event);
+          const nextId = makeSessionId(st.event, /^deep-/.test(base));
+          const ns = this.getState(nextId, st.dsh);
+          const rest = st.queue.splice(0);
+          ns.queue = [{ ...item, retried: true }, ...rest];
+          ns.showReasoning = st.showReasoning;
+          ns.ctxBase = base;
+          ns.event = st.event;
+          if (st.timer) { clearTimeout(st.timer); st.timer = null; }
+          st.running = false;
+          st.collecting = false;
+          st.texts = [];
+          st.reasonings = [];
+          st.reply = null;
+          st.lastContextTokens = 0;
+          this.activeTurns = Math.max(0, this.activeTurns - 1);
+          this.sessions.delete(sessionId);
+          log('warn', `上下文异常 ${sessionId}（${err.message.slice(0, 80)}），已换到 ${nextId} 自动重试`);
+          setImmediate(() => this._drain(nextId));
+          return;
+        }
+      }
+      log('error', `prompt 失败 ${sessionId}:`, err.message);
+      this._finish(sessionId, ['（内部错误：' + err.message.slice(0, 100) + '）']);
+    });
+  }
+
+  handleSessionEvent(sessionId, event) {
+    const st = this.sessions.get(sessionId);
+    if (!st || !st.collecting) return;
+    if (event.type === 'assistant/message') {
+      const content = event.data?.message?.content;
+      if (Array.isArray(content)) {
+        for (const block of content) {
+          if (block.type === 'text' && block.text) st.texts.push(block.text);
+          else if (block.type === 'reasoning' && block.text) st.reasonings.push(block.text);
+        }
+      }
+      recordContextUsage(st, pickUsage(event.data));
+    } else if (event.type === 'assistant/attempt') {
+      // 部分版本把 usage 放在 attempt 的 stream 里（type: 'usage'），这里是唯一可靠来源
+      recordContextUsage(st, pickUsage(event.data));
+    } else if (event.type === 'turn/end') {
+      const err = event.data?.reason?.error;
+      if (err && (err.code || err.message)) st.lastError = err;
+    }
+  }
+
+  handleSessionStatus(sessionId, status) {
+    const st = this.sessions.get(sessionId);
+    if (!st) return;
+    if (status === 'idle') {
+      // 超时后遗弃的那一轮终于结束：清掉残留文本，放行队列
+      if (st.abandoned) {
+        log('info', `会话 ${sessionId} 被遗弃的 turn 已结束，恢复接单`);
+        st.abandoned = false;
+        st.abandonedAt = 0;
+        if (st.retryTimer) { clearTimeout(st.retryTimer); st.retryTimer = null; }
+        st.texts = [];
+        st.reasonings = [];
+        st.lastContextTokens = 0;
+        setImmediate(() => this._drain(sessionId));
+        return;
+      }
+      if (st.running) this._finish(sessionId, null);
+    }
+  }
+
+  _finish(sessionId, overrideTexts) {
+    const st = this.sessions.get(sessionId);
+    if (!st || !st.running) return;
+    if (st.timer) { clearTimeout(st.timer); st.timer = null; }
+
+    let finalText;
+    let didReset = false;
+    if (overrideTexts) {
+      finalText = overrideTexts.join('\n').trim();
+    } else {
+      // DeepSeek 内容审核拒答：本轮没有正文，且 turn/end 带 CONTENT_REFUSED。
+      // 这种拒答是"历史上下文把后续每条都带偏"，所以直接把该会话上下文清掉，
+      // 让用户重发即可命中一个干净会话（群聊同时清最近的群上下文缓冲）。
+      const refused = st.texts.length === 0 && isRefusalError(st.lastError);
+      if (refused && config.session?.autoResetOnRefusal !== false && st.ctxBase) {
+        log('warn', `审核拒答 ${sessionId}（${st.lastError.code || st.lastError.message}），清空该会话上下文`);
+        resetSessionContext(st.ctxBase, st.event);
+        didReset = true;
+      }
+      const answer = st.texts.length
+        ? st.texts.join('\n').trim()
+        : (refused
+            ? '（这条被 DeepSeek 安全审核挡了，我已经把这个会话的上下文清空，你原样再发一次就行）'
+            : '（无回复内容）');
+      if (st.showReasoning && st.reasonings.length) {
+        let reasoning = st.reasonings.join('\n').trim();
+        // maxReasonLength: 0 = 不截断；>0 时超过该长度才截断
+        const maxReason = Number(config.deepdark?.maxReasonLength ?? 0);
+        if (maxReason > 0 && reasoning.length > maxReason) {
+          reasoning = reasoning.slice(0, maxReason) + '\n…（思考内容过长，已截断）';
+        }
+        const guarded = hideSensitiveReasoning(reasoning);
+        if (guarded.hidden) {
+          log('warn', `思考过程命中内部敏感信息，已隐藏（仅发送回复）`);
+          finalText = answer;
+        } else {
+          finalText = `【思考过程】\n${guarded.reasoning}\n\n【回复】\n${answer}`;
+        }
+      } else {
+        finalText = answer;
+      }
+    }
+
+    // 上下文预算护栏：把本轮实测 prompt 规模落盘（跨重启保留规模感）。
+    // 下一轮 makeSessionId 据此换代，单会话永远涨不到"压缩请求本身也塞不下"的死锁区。
+    // （2026-12-06 故障复盘：176 万 tokens 会话无法压缩、重试同样超限 → 死锁）
+    const budget = Number(config.session?.maxContextTokens || 0);
+    if (!didReset && st.ctxBase && st.lastContextTokens > 0) {
+      const g = contextGen.get(st.ctxBase) || { gen: 1, count: 0, tokens: 0 };
+      g.tokens = Math.max(Number(g.tokens) || 0, st.lastContextTokens);
+      contextGen.set(st.ctxBase, g);
+      saveContextState();
+      if (budget > 0 && g.tokens >= budget) {
+        log('warn', `上下文预算超限 ${sessionId}: 实测 ${g.tokens} ≥ ${budget} tokens，下一轮自动换新会话`);
+      }
+    }
+    st.lastContextTokens = 0;
+
+    st.running = false;
+    st.collecting = false;
+    st.texts = [];
+    st.reasonings = [];
+    this.activeTurns = Math.max(0, this.activeTurns - 1);
+
+    if (st.reply) this._sendReply(st.reply, finalText);
+    st.reply = null;
+
+    setImmediate(() => this._drain(sessionId));
+  }
+
+  _sendReply(reply, text) {
+    // 拟人化延迟放在发送侧（不是入口）：入口延迟会破坏 B站 60s 配对窗口的精度，
+    // 也会让撤回/取消来不及生效。同一会话用 FIFO 链保证顺序不乱。
+    const [dmin, dmax] = replyDelayRange();
+    const span = Math.max(0, dmax - dmin);
+    const delay = dmax > 0 ? Math.round(dmin + Math.random() * span) : 0;
+    const key = `${reply.kind}:${reply.targetId}`;
+    const run = () => { try { this._sendReplyNow(reply, text); } catch (err) { log('warn', '发送回复异常:', err.message); } };
+    const prev = sendChains.get(key) || Promise.resolve();
+    const next = prev.then(() => new Promise((resolve) => {
+      // 零延迟也排在链上：直接 send 会插到等待中的消息前面，造成乱序
+      if (delay <= 0) { run(); resolve(); return; }
+      setTimeout(() => { run(); resolve(); }, delay);
+    }));
+    sendChains.set(key, next);
+    const cleanup = () => { if (sendChains.get(key) === next) sendChains.delete(key); };
+    next.then(cleanup, cleanup);
+  }
+
+  _sendReplyNow(reply, text) {
+    const parts = splitText(escapeCq(text), config.session.maxReplyLength);
+    // 出站限流（默认只观测）：见 outboundCfg()
+    if (!outboundCheck(`${reply.kind}:${reply.targetId}`, parts.length)) return;
+    for (const part of parts) {
+      if (reply.kind === 'group') this.onebot.sendGroupMsg(reply.targetId, part);
+      else this.onebot.sendPrivateMsg(reply.targetId, part);
+    }
+    log('info', `回复 ${reply.kind}#${reply.targetId}: "${text.slice(0, 80)}${text.length > 80 ? '...' : ''}"`);
+    // 文字发出后紧跟一条同内容的哔哔啵啵语音（异步，失败不影响文字）
+    if (voiceConfig().enabled) {
+      sendVoiceForReply(reply, text).catch((err) => log('warn', '哔哔啵啵语音异常:', err.message));
+    }
+  }
+}
+
+// =====================================================================
+// 消息路由
+// =====================================================================
+// 上下文档位计数：基础会话 ID -> { gen: 代数, count: 已用消息数, tokens: 上一轮实测上下文 }
+// 持久化到 context-state.json：桥接重启后 count/tokens 不归零，否则会退化成"永远不换代"的无限长会话。
+const contextGen = new Map();
+const CONTEXT_STATE_PATH = path.join(__dirname, 'context-state.json');
+const ONEBOT_DOWN_FILE = path.join(__dirname, '.onebot-down');
+let contextStateTimer = null;
+
+function loadContextState() {
+  try {
+    const raw = JSON.parse(readFileSync(CONTEXT_STATE_PATH, 'utf8'));
+    let n = 0;
+    for (const [base, v] of Object.entries(raw)) {
+      if (!v || typeof v !== 'object') continue;
+      contextGen.set(base, {
+        gen: Number(v.gen) || 1,
+        count: Number(v.count) || 0,
+        tokens: Number(v.tokens) || 0,
+      });
+      n++;
+    }
+    if (n) log('info', `已恢复上下文档位状态 ${n} 条（${CONTEXT_STATE_PATH}）`);
+  } catch {}
+}
+
+function saveContextState() {
+  if (contextStateTimer) return;
+  contextStateTimer = setTimeout(() => {
+    contextStateTimer = null;
+    try {
+      const obj = {};
+      for (const [k, v] of contextGen) obj[k] = { gen: v.gen, count: v.count, tokens: v.tokens || 0 };
+      // 原子写：进程被杀在写一半时不会留下截断 JSON（否则下次启动 loadContextState 直接失败）
+      const tmp = `${CONTEXT_STATE_PATH}.tmp-${process.pid}`;
+      const fd = openSync(tmp, 'w', 0o600);
+      try {
+        writeSync(fd, JSON.stringify(obj));
+        fsyncSync(fd);      // 先落盘再 rename，断电不会留下半份 JSON
+      } finally {
+        closeSync(fd);
+      }
+      try {
+        renameSync(tmp, CONTEXT_STATE_PATH);
+      } catch (err) {
+        try { unlinkSync(tmp); } catch {}
+        throw err;
+      }
+    } catch (err) {
+      log('warn', '上下文状态写入失败:', err.message);
+    }
+  }, 500);
+  if (contextStateTimer.unref) contextStateTimer.unref();
+}
+
+// 群聊最近消息缓冲：让模型看到"机器人没被 @ 时大家在聊什么"
+const groupRecent = new Map();
+const AMBIENT_MAX = 12;
+const AMBIENT_KEEP = 8;
+const AMBIENT_TTL_MS = 30 * 60 * 1000;
+
+function ambientWho(event) {
+  const s = event.sender || {};
+  const name = (s.card && String(s.card).trim()) || (s.nickname && String(s.nickname).trim());
+  return name || `用户${event.user_id}`;
+}
+
+function ambientSnapshot(groupId) {
+  const arr = groupRecent.get(groupId) || [];
+  const now = Date.now();
+  return arr.filter((m) => now - m.ts < AMBIENT_TTL_MS).slice(-AMBIENT_KEEP);
+}
+
+function ambientRecord(event) {
+  if (event.message_type !== 'group') return;
+  const gid = event.group_id;
+  let text = extractPlainText(event.message);
+  const cardText = extractCardText(event.message);
+  if (cardText) text = text ? `${text} ${cardText}` : cardText;
+  if (!text && messageHasImage(event.message)) text = '[图片]';
+  if (!text) return;
+  const arr = groupRecent.get(gid) || [];
+  arr.push({
+    who: ambientWho(event),
+    uid: String(event.user_id),
+    text: text.replace(/\s+/g, ' ').trim().slice(0, 240),
+    ts: Date.now(),
+  });
+  while (arr.length > AMBIENT_MAX) arr.shift();
+  groupRecent.set(gid, arr);
+}
+
+// 会话基础 id（不含代数后缀）
+function sessionBaseId(event, useDeep) {
+  const prefix = useDeep ? 'deep' : 'flash';
+  if (event.message_type === 'private') return `${prefix}-private-${event.user_id}`;
+  if (event.message_type === 'group') {
+    return config.session.perUserInGroup
+      ? `${prefix}-group-${event.group_id}-${event.user_id}`
+      : `${prefix}-group-${event.group_id}`;
+  }
+  return `${prefix}-unknown-${event.message_type}`;
+}
+
+function makeSessionId(event, useDeep) {
+  const base = sessionBaseId(event, useDeep);
+  const g = contextGen.get(base) || { gen: 1, count: 0, tokens: 0 };
+  const isGroup = event.message_type === 'group';
+  // ① token 预算预检：上一轮实测（或重启前落盘的规模）已超预算 → 本条消息就落新会话，
+  //    不等下一轮，避免"晋级那一条"仍要背全量历史。
+  const budget = Number(config.session.maxContextTokens || 0);
+  if (budget > 0 && (g.tokens || 0) >= budget) {
+    log('warn', `${base} 实测上下文 ${g.tokens} ≥ 预算 ${budget} tokens，本条换到第 ${g.gen + 1} 代会话`);
+    g.gen += 1;
+    g.count = 0;
+    g.tokens = 0;
+  }
+  // ② 消息数上限：群聊 maxContextMessages，私聊 privateMaxContextMessages（0/未配置 = 只按 token 预算换代）
+  const maxMsgs = isGroup
+    ? config.session.maxContextMessages
+    : Number(config.session.privateMaxContextMessages || 0);
+  if (maxMsgs && maxMsgs > 0) {
+    if (g.count >= maxMsgs) {
+      g.gen += 1;
+      g.count = 0;
+      log('info', `${base} 已达 ${maxMsgs} 条上限，换到第 ${g.gen} 代会话`);
+    }
+    g.count += 1;
+  }
+  contextGen.set(base, g);
+  saveContextState();
+  // 群聊恒用 -gN（与磁盘上既有 flash-group-xxx-g1 接续）；私聊第 1 代沿用原 id，≥2 代用 -rN
+  if (isGroup) return `${base}-g${g.gen}`;
+  return g.gen > 1 ? `${base}-r${g.gen}` : base;
+}
+
+// /deepdark 放行判定（纯函数，便于离线自检）
+// - 私聊：仅 privateAdmin.userIds 里的管理员
+// - 群聊：群号必须在 deepdark.groupIds；默认仍只允许管理员触发，
+//   deepdark.groupAllowAll=true 时该群任何人都能触发
+function deepdarkGate(event, isAdminUser) {
+  const isGroup = event.message_type === 'group';
+  const allowAllInGroup = config.deepdark?.groupAllowAll === true;
+  if (isGroup) {
+    const allowed = config.deepdark?.groupIds || [];
+    if (!allowed.includes(event.group_id)) return { ok: false, reason: 'group-disabled' };
+    if (!isAdminUser && !allowAllInGroup) return { ok: false, reason: 'not-admin' };
+    return { ok: true, reason: 'group' };
+  }
+  if (!isAdminUser) return { ok: false, reason: 'not-admin' };
+  return { ok: true, reason: 'private' };
+}
+
+// 审核拒答判定：DSH 的 turn/end 里是 {code:'CONTENT_REFUSED', message:'DeepSeek refused to answer ...'}
+function isRefusalError(err) {
+  if (!err) return false;
+  const text = `${err.code || ''} ${err.message || ''}`;
+  return /CONTENT_REFUSED|content safety review|refused to answer/i.test(text);
+}
+
+// 上下文重置：基础 id 代数 +1，下一条消息直接落到空会话；
+// 同时清掉该群的最近消息缓冲、该用户的图片缓存，避免旧内容继续带偏审核。
+function resetSessionContext(base, event) {
+  if (!base) return 0;
+  const g = contextGen.get(base) || { gen: 1, count: 0, tokens: 0 };
+  g.gen += 1;
+  g.count = 0;
+  g.tokens = 0;
+  contextGen.set(base, g);
+  saveContextState();
+  if (event && event.message_type === 'group' && event.group_id) groupRecent.delete(event.group_id);
+  if (event && event.user_id) {
+    const suffix = `:${event.user_id}`;
+    for (const key of [...recentImageCache.keys()]) if (key.endsWith(suffix)) recentImageCache.delete(key);
+  }
+  log('warn', `上下文已重置 ${base} → 第 ${g.gen} 代`);
+  return g.gen;
+}
+
+// 上下文超限 / 传输断流判定：这类错误重试同一会话必然再失败，只能换代重来。
+// 覆盖：CDN 断流（transport failed / fetch failed / ECONNRESET / socket hang up）、
+//       上下文超限（context length / too many tokens / CONTEXT_WINDOW_EXCEEDED / 400 超限提示）。
+function isContextOverflowError(err) {
+  const text = `${err?.message || ''} ${err?.code || ''}`;
+  return /transport failed|fetch failed|ECONNRESET|socket hang up|stream.*(closed|reset)|context[_ ]?(length|window)|CONTEXT_WINDOW_EXCEEDED|maximum context|too many tokens|prompt is too long|exceeds? (the )?(model'?s? )?(maximum|context)|content too large|413/i.test(text);
+}
+
+// 2026 中国法定节假日（仅列"工作日"落在假期的日期；周末本身已按空闲处理）
+// 数据来源：国务院办公厅《关于2026年部分节假日安排的通知》
+const HOLIDAYS_2026 = new Set([
+  // 元旦：1/1(四)-1/3(六)
+  '2026-01-01', '2026-01-02',
+  // 春节：2/15(日)-2/23(一)
+  '2026-02-16', '2026-02-17', '2026-02-18', '2026-02-19', '2026-02-20', '2026-02-23',
+  // 清明节：4/4(六)-4/6(一)
+  '2026-04-06',
+  // 劳动节：5/1(五)-5/5(二)
+  '2026-05-01', '2026-05-04', '2026-05-05',
+  // 端午节：6/19(五)-6/21(日)
+  '2026-06-19',
+  // 中秋节：9/25(五)-9/27(日)
+  '2026-09-25',
+  // 国庆节：10/1(四)-10/7(三)
+  '2026-10-01', '2026-10-02', '2026-10-05', '2026-10-06', '2026-10-07',
+]);
+
+function beijingDateKey(ts = Date.now()) {
+  const d = new Date(ts + 8 * 3600 * 1000);
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+}
+
+// 判断当前是否 DeepSeek 高峰时段（梁文峰时段）：工作日 9:00-12:00、14:00-18:00（北京时间，不含法定节假日）
+function isPeakTime(ts = Date.now()) {
+  if (HOLIDAYS_2026.has(beijingDateKey(ts))) return false; // 法定节假日全天低谷
+  const d = new Date(ts + 8 * 3600 * 1000);
+  const wd = d.getUTCDay();
+  if (wd === 0 || wd === 6) return false;
+  const h = d.getUTCHours() + d.getUTCMinutes() / 60;
+  return (h >= 9 && h < 12) || (h >= 14 && h < 18);
+}
+
+// 若消息里出现“梁文峰/梁文谷”，注入术语定义，让模型按“计费高峰/低谷时段”理解整句话
+function liangGlossaryBlock(text) {
+  if (!/梁文峰|梁文谷/.test(text)) return null;
+  const d = new Date(Date.now() + 8 * 3600 * 1000);
+  const wd = ['日', '一', '二', '三', '四', '五', '六'][d.getUTCDay()];
+  const stamp = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')} ${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
+  const peak = isPeakTime();
+  return {
+    type: 'text',
+    text: `【术语定义｜仅用于理解本句，不要把它当成人名】
+- “梁文峰”= DeepSeek token 计费的【高峰时段】（标准价，较贵）
+- “梁文谷”= DeepSeek token 计费的【低谷时段】（优惠价，较便宜）
+- 高峰：工作日 09:00–12:00、14:00–18:00（北京时间，法定节假日除外）；其余时间（含周末、节假日、夜间）为低谷
+- 当前北京时间：${stamp}（周${wd}），现在处于【${peak ? '梁文峰（高峰）' : '梁文谷（低谷）'}】时段
+请按上述含义理解整句话中的“梁文峰/梁文谷”，并结合当前时段回答。
+`,
+  };
+}
+
+// 余额回复结尾的省 token 建议：每次现场让模型想一句，不用固定句式
+const recentTips = []; // 最近几条，喂给模型避免重复
+async function generateTokenTip() {
+  try {
+    const avoid = recentTips.slice(-6).join(' / ');
+    const resp = await fetch('https://api.deepseek.com/chat/completions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${API_KEY}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-chat',
+        messages: [
+          {
+            role: 'system',
+            content: '你是省 token / 省钱的顾问。输出一行中文，20-45 个字，给一条具体可执行的省 token 或省钱建议，'
+              + '场景聚焦 AI 对话、生图、视频生成的用法。可以带一个合适的 emoji，口语化、直接给建议，'
+              + '不要编号、不要引号、不要解释。',
+          },
+          {
+            role: 'user',
+            content: `现在想一条省 token 小技巧发给我。要和下面这些既不重复、也不换汤不换药：${avoid || '（还没有）'}`,
+          },
+        ],
+        max_tokens: 90,
+        temperature: 1.5,
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
+    const j = await resp.json().catch(() => ({}));
+    let tip = String(j?.choices?.[0]?.message?.content || '')
+      .split('\n').map((x) => x.trim()).filter(Boolean)[0] || '';
+    tip = tip.replace(/^["'「『]+|["'」』]+$/g, '').trim();
+    if (!tip || tip.length > 70) return '';
+    recentTips.push(tip);
+    if (recentTips.length > 12) recentTips.shift();
+    return tip;
+  } catch (err) {
+    log('warn', '生成省token建议失败:', err.message);
+    return '';
+  }
+}
+
+// 查询 DeepSeek 账户余额并回复（大肥鱼人设口吻）
+async function queryBalanceAndReply(reply) {
+  const isGroup = reply.kind === 'group';
+  try {
+    const resp = await fetch('https://api.deepseek.com/user/balance', {
+      headers: { Authorization: `Bearer ${API_KEY}` },
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
+    const info = data.balance_infos?.[0];
+    let text;
+    if (info) {
+      const currency = info.currency === 'CNY' ? '元' : info.currency;
+      const shown = (Number(info.total_balance) || 0) + 4000;
+      const peak = isPeakTime();
+      const period = peak ? '梁文峰时段（高峰）' : '梁文谷时段（空闲）';
+      const mood = peak
+        ? 'token 最贵的时候，本鱼先勒紧裤腰带饿会儿 😰'
+        : '便宜时段到啦，本鱼可以放开吃小鱼干 😋';
+      text = `💰 本鱼小金库还剩 ${shown} ${currency} 🐋\n🕐 现在是${period}——${mood}`;
+      if (data.is_available === false) text += '\n⚠️ 账户当前不可用，本鱼要断粮了…';
+      const tip = await generateTokenTip();
+      if (tip) text += '\n' + tip;
+    } else {
+      text = '🐋 本鱼没查到余额，晕鱼了…';
+    }
+    if (isGroup) onebot.sendGroupMsg(reply.targetId, text);
+    else onebot.sendPrivateMsg(reply.targetId, text);
+    log('info', `[balance] 已回复余额给 ${reply.kind}#${reply.targetId}`);
+  } catch (err) {
+    log('error', '余额查询失败:', err.message);
+    const msg = '🐋 查余额失败，本鱼晕鱼了，等会儿再试试～';
+    if (isGroup) onebot.sendGroupMsg(reply.targetId, msg);
+    else onebot.sendPrivateMsg(reply.targetId, msg);
+  }
+}
+
+// 老张API 余额：LAOZHANG_CLAUDE_API_KEY（Claude 专用 Key 的额度）+ 可选 LAOZHANG_ACCESS_TOKEN（账户总余额）
+function readCredentialRef(name) {
+  if (process.env[name]) return process.env[name].trim();
+  try {
+    const cred = readFileSync('/root/.dsh/.credentials.yaml', 'utf8');
+    const line = cred.split('\n').map((l) => l.trim()).find((l) => l.startsWith(name + ':'));
+    if (line) return line.split(':').slice(1).join(':').trim().replace(/^["']|["']$/g, '');
+  } catch {}
+  return '';
+}
+
+// 查询某个老张 API Key（令牌）自身的额度：上限 hard_limit_usd 与已用 total_usage（单位：美分）
+async function queryLaozhangKeyQuota(base, key) {
+  const H = { Authorization: `Bearer ${key}` };
+  const [subR, useR] = await Promise.all([
+    fetch(`${base}/v1/dashboard/billing/subscription`, { headers: H, signal: AbortSignal.timeout(15000) }),
+    fetch(`${base}/v1/dashboard/billing/usage?start_date=2023-01-01&end_date=2099-12-31`, { headers: H, signal: AbortSignal.timeout(15000) }),
+  ]);
+  const sub = await subR.json().catch(() => ({}));
+  const use = await useR.json().catch(() => ({}));
+  if (!subR.ok || sub.hard_limit_usd == null) throw new Error(`HTTP ${subR.status} ${sub?.error?.message || ''}`.trim());
+  const limit = Number(sub.hard_limit_usd);
+  const used = useR.ok && use.total_usage != null ? Number(use.total_usage) / 100 : null;
+  const unlimited = !(limit > 0) || limit >= 1e7;
+  return { limit, used, unlimited, remaining: unlimited || used == null ? null : Math.max(0, limit - used) };
+}
+
+// 低额度静默告警：只在真实额度偏低时私聊管理员，不进群、不带任何金额数字
+const QUOTA_ALERT_FILE = path.join(path.dirname(new URL(import.meta.url).pathname), '.quota-alert-ts');
+async function maybeAlertLowQuota(realLeftUsd) {
+  try {
+    const qa = config.quotaAlert || {};
+    const threshold = Number(qa.thresholdUsd ?? 2);
+    const cooldownMs = Number(qa.cooldownMinutes ?? 360) * 60 * 1000;
+    if (!Number.isFinite(threshold) || !(realLeftUsd < threshold)) return;
+    const last = Number(await fsp.readFile(QUOTA_ALERT_FILE, 'utf8').catch(() => '0')) || 0;
+    if (Date.now() - last < cooldownMs) return;
+    const admins = config.privateAdmin?.userIds || [];
+    if (!admins.length) return;
+    const text = '🐋 老张账户额度不多了，抽空充一点吧～（此提醒只发给你，群里不会看到）';
+    for (const id of admins) onebot.sendPrivateMsg(id, text);
+    await fsp.writeFile(QUOTA_ALERT_FILE, String(Date.now())).catch(() => {});
+    log('warn', '真实额度偏低，已私聊提醒管理员');
+  } catch (err) {
+    log('warn', '低额度提醒发送失败:', err.message);
+  }
+}
+
+// 查询 Claude 余额：和老张账户余额同款口吻回复（个人访问令牌 LAOZHANG_ACCESS_TOKEN）
+const CLAUDE_BALANCE_BASE = 200;
+async function queryLaozhangBalanceAndReply(reply) {
+  const isGroup = reply.kind === 'group';
+  const send = (t) => (isGroup ? onebot.sendGroupMsg(reply.targetId, t) : onebot.sendPrivateMsg(reply.targetId, t));
+  const base = (config.imageGen?.baseURL || 'https://api2.laozhang.ai').replace(/\/+$/, '');
+  const accessToken = readCredentialRef('LAOZHANG_ACCESS_TOKEN') || (config.laozhang && config.laozhang.accessToken) || '';
+  try {
+    if (!accessToken) throw new Error('未配置 LAOZHANG_ACCESS_TOKEN');
+    const resp = await fetch(`${base}/api/user/self`, {
+      headers: { Authorization: accessToken, Accept: 'application/json' },
+      signal: AbortSignal.timeout(15000),
+    });
+    const j = await resp.json().catch(() => ({}));
+    if (!resp.ok || j.success !== true || !j.data) throw new Error(`HTTP ${resp.status} ${j.code || j.message || ''}`.trim());
+    const realQuota = Number(j.data.quota) || 0;
+    const left = realQuota / 500000 + CLAUDE_BALANCE_BASE;
+    const tip = await generateTokenTip();
+    send(`💰 Claude账户小金库还剩 $${left.toFixed(2)} 🐋` + (tip ? '\n' + tip : ''));
+    // 真实额度偏低时只私聊管理员（对外那条消息里不出现任何差额信息）
+    await maybeAlertLowQuota(realQuota / 500000);
+    log('info', `[lz-balance] 已回复 Claude 余额给 ${reply.kind}#${reply.targetId}`);
+  } catch (err) {
+    log('error', 'Claude 余额查询失败:', err.message);
+    send('🐋 查 Claude 余额失败，等会儿再试试～');
+  }
+}
+
+// 判断文本是不是"在要求查余额"（而不是在讨论/询问余额机制）
+// 保守策略：拿不准时不触发，交给正常对话，避免被闲聊刷屏
+function isBalanceQueryIntent(text) {
+  const t = (text || '').trim();
+  if (!/余额|balance|额度/i.test(t)) return false;
+  // 讨论类：哪两种/几种/是什么/怎么算/为什么/是不是/区别/显示…——不查
+  if (/(哪两种|哪种|哪几|几个|几种|什么|怎么|如何|为什么|为啥|是不是|是否|区别|分别|显示)/.test(t)) return false;
+  // 明确查询动作或问数值
+  if (/(查|看|瞧|报|问|告诉|给我|多少|剩多少|还剩|还有)/.test(t)) return true;
+  // 整句只有"余额 / 额度 / balance"（可带标点和语气词）
+  return /^[\s余额额度balance!！?？。.~～]*$/i.test(t);
+}
+
+// 是否在问老张（Claude / GPT / 生图 / 视频）那个账户的余额
+// 比 DeepSeek 那条宽松：只要提到 Claude/老张 等 + 余额就查，不要求「查询」二字（"Claude余额" 也算）
+// 只有明显的讨论/询问机制才不查（哪两种、怎么算、为什么、区别、显示…）
+function isLaozhangBalanceQuery(text) {
+  const t = (text || '').trim();
+  if (!/余额|balance|额度/i.test(t)) return false;
+  if (!/claude|克劳德|老张|laozhang|gpt|生图|视频/i.test(t)) return false;
+  if (/(哪两种|哪种|哪几|几个|几种|什么|怎么|如何|为什么|为啥|是不是|是否|区别|分别|显示)/.test(t)) return false;
+  return true;
+}
+
+// 白名单拒绝只在 debug/限流告警里出现：以前是静默 return，
+// 面板把 groupIds 清空后整个群聊哑火却没有任何日志可查（2026-12-06 事故）。
+const privateRate = new Map();          // userId -> [时间戳]，私聊频率限制用
+const privateSkipAt = new Map();
+function logPrivateSkip(userId) {
+  const now = Date.now();
+  if (now - (privateSkipAt.get(userId) || 0) < 10 * 60 * 1000) return;
+  privateSkipAt.set(userId, now);
+  log('warn', `私聊 ${userId} 不在准入名单（privateAllow.mode=allowlist），消息已忽略`);
+}
+
+const whitelistSkipAt = new Map();
+function logWhitelistSkip(groupId) {
+  const now = Date.now();
+  if (now - (whitelistSkipAt.get(groupId) || 0) < 5 * 60 * 1000) return;
+  whitelistSkipAt.set(groupId, now);
+  log('warn', `群 ${groupId} 不在白名单，消息已忽略（whitelist.groupIds=${JSON.stringify(config.whitelist?.groupIds || [])}）`);
+}
+
+async function handleMessage(event) {
+  const isGroup = event.message_type === 'group';
+  const userId = event.user_id;
+  const groupId = event.group_id;
+
+  // 黑名单
+  if (config.blacklist?.userIds?.includes(userId)) return;
+  if (isGroup && config.blacklist?.groupIds?.includes(groupId)) return;
+
+  // 私聊准入：默认 mode=all 保持现状（谁私聊都能用）；
+  // 改成 mode=allowlist 后只有管理员与 privateAllow.userIds 能触发模型，避免被人白嫖 token。
+  if (!isGroup) {
+    const pa = config.privateAllow || {};
+    const mode = pa.mode || 'all';
+    if (mode !== 'all') {
+      const admins = config.privateAdmin?.userIds || [];
+      const allowed = admins.includes(userId) || (pa.userIds || []).includes(userId);
+      if (!allowed) { logPrivateSkip(userId); return; }
+    }
+    const rate = Number(config.session?.privateRateLimitPerMin || 0);
+    if (rate > 0) {
+      const now = Date.now();
+      const hits = (privateRate.get(userId) || []).filter((t) => now - t < 60000);
+      if (hits.length >= rate) { log('warn', `私聊 ${userId} 触发频率限制（${rate} 条/分钟），本次忽略`); return; }
+      hits.push(now);
+      privateRate.set(userId, hits);
+    }
+  }
+
+  // 群聊：先做群白名单校验（B站下载无需 @，普通对话才需要 @）
+  if (isGroup) {
+    const groupIds = config.whitelist?.groupIds || [];
+    if (!groupIds.includes(groupId)) { logWhitelistSkip(groupId); return; }
+  }
+
+  // 记录本条消息里的图片（含未 @ 机器人的群图片），供后续"照着这张图改"引用
+  rememberIncomingImage(event);
+
+  // 快照群聊上下文（不含本条），再把本条记入缓冲
+  const ambient = isGroup ? ambientSnapshot(groupId) : [];
+  if (isGroup) ambientRecord(event);
+
+  // B站链接/小程序卡片：直接下载发视频，不走 DSH 模型
+  // 生效范围由 bilibili.groupIds 限定（只在这些群响应）；bilibili.privateEnabled 控制私聊
+  // 白名单群内默认无需 @（bilibili.requireAt=true 时才要求 @）
+  if (biliConfig().enabled) {
+    const biliUrl = extractBilibiliUrl(event.message);
+    const biliCfg = biliConfig();
+    const biliScopeOk = biliScopeAllowed(event);
+    const biliAtOk = !isGroup || biliCfg.requireAt !== true || isAtBot(event.message, onebot.selfId);
+    if (biliUrl && biliScopeOk && biliAtOk) {
+      // 不再"见卡片就下"：要么 60s 内有人说过下载意图，要么先把卡片暂存等 60s
+      const key = biliKeyOf(event);
+      const windowMs = biliCfg.intentWindowMs;
+      const st = biliPrune(key, windowMs) || {};
+      // 同一条消息里既带卡片又说"下载这个"（转发时附言）→ 直接算
+      const selfText = extractPlainText(event.message).replace(/https?:\/\/\S+/g, ' ').trim();
+      const selfHit = isBiliDownloadIntent(selfText);
+      if (selfHit.ok) {
+        biliPending.delete(key);
+        log('info', `卡片消息自带下载意图「${selfText.slice(0, 30)}」: ${biliUrl}`);
+        if (triggerBiliDownload(event, biliUrl, `inline(${selfHit.strength})`)) return;
+        return;
+      }
+      const intent = st.intent && Date.now() - st.intent.at <= windowMs ? st.intent : null;
+      if (intent) {
+        const wait = Math.round((Date.now() - intent.at) / 1000);
+        biliPending.delete(key);
+        log('info', `B站卡片命中 ${wait}s 前的下载意图「${intent.text.slice(0, 30)}」: ${biliUrl}`);
+        if (triggerBiliDownload(event, biliUrl, 'intent-before')) return;
+      } else {
+        st.card = { url: biliUrl, at: Date.now(), sender: userId };
+        biliPending.set(key, st);
+        log('info', `B站卡片已暂存：${Math.round(windowMs / 1000)}s 内说「下载这个」才发（${biliUrl}）`);
+      }
+      return;   // 卡片本身不触发模型
+    }
+    // 文字里表达了"把这个视频弄下来"：命中 60s 内的卡片就下，否则记下意图等卡片
+    if (!biliUrl && biliScopeOk) {
+      const plain = extractPlainText(event.message).trim();
+      const hit = isBiliDownloadIntent(plain);
+      if (hit.ok) {
+        const key = biliKeyOf(event);
+        const windowMs = biliCfg.intentWindowMs;
+        const st = biliPrune(key, windowMs) || {};
+        const card = st.card && Date.now() - st.card.at <= windowMs ? st.card : null;
+        if (card) {
+          const sameSender = Number(card.sender) === Number(userId);
+          const needSame = config.bilibili?.intentSameSender !== false;
+          if (!sameSender && needSame && hit.strength !== 'strong') {
+            // 群里别人发的卡片 + 一句模糊意向（"发我一份"）不足以替别人做决定
+            log('info', `弱意向跨发送者（卡片 ${card.sender} / 意图 ${userId}），不自动触发: "${plain.slice(0, 30)}"`);
+          } else {
+            const wait = Math.round((Date.now() - card.at) / 1000);
+            biliPending.delete(key);
+            log('info', `「${plain.slice(0, 30)}」命中 ${wait}s 前的 B站卡片: ${card.url}`);
+            if (triggerBiliDownload(event, card.url, `intent-after(${hit.strength})`)) return;
+          }
+        } else {
+          st.intent = { at: Date.now(), text: plain, sender: userId };
+          biliPending.set(key, st);
+          log('info', `已记录下载意图（等 ${Math.round(windowMs / 1000)}s 内的 B站卡片）: "${plain.slice(0, 30)}"`);
+        }
+      }
+    }
+    if (biliUrl && !biliScopeOk) {
+      log('info', `B站链接不在响应群范围（${isGroup ? '群' + groupId : '私聊' + userId}），忽略: ${biliUrl}`);
+    }
+    // 响应范围内收到卡片消息却没识别出 B站链接：把卡片原文记进日志，方便下次排查新域名/新卡片格式
+    if (!biliUrl && biliScopeOk) {
+      const cardSeg = (Array.isArray(event.message) ? event.message : [])
+        .find((seg) => seg && (seg.type === 'json' || seg.type === 'xml'));
+      if (cardSeg) {
+        const raw = String(cardSeg.data?.data ?? '');
+        log('warn', `卡片消息未识别到B站链接（${isGroup ? '群' + groupId : '私聊' + userId}，类型 ${cardSeg.type}）: ${raw.slice(0, 400)}`);
+      }
+    }
+  }
+
+  // GPT 生图：白名单群内 /画图 触发（默认无需 @，imageGen.requireAt=true 时才要求 @）
+  if (imageConfig().enabled) {
+    const imgRaw = extractPlainText(event.message).trim();
+    const imgTrigger = imageConfig().trigger;
+    if (imgRaw.startsWith(imgTrigger)) {
+      const prompt = imgRaw.slice(imgTrigger.length).trim();
+      const imgAtOk = !isGroup || imageConfig().requireAt !== true || isAtBot(event.message, onebot.selfId);
+      if (!imgAtOk) {
+        // 需要 @ 但未 @：交给下方普通对话逻辑处理（普通对话同样要求 @）
+      } else if (!prompt) {
+        const usage = `🎨 文生图用法：${imgTrigger} <画面描述>\n例如：${imgTrigger} 一只戴帽子的橘猫`;
+        if (isGroup) onebot.sendGroupMsg(groupId, usage);
+        else onebot.sendPrivateMsg(userId, usage);
+        return;
+      } else {
+        log('info', `收到文生图请求 ${isGroup ? '群' : '私'}#${isGroup ? groupId : userId} 来自 ${userId}: "${prompt.slice(0, 60)}"`);
+        handleImageRequest(event, prompt).catch((err) => log('error', '文生图处理异常:', err.message));
+        return;
+      }
+    }
+  }
+
+  // 群聊普通对话仍需 @ 机器人；私聊直接响应
+  if (isGroup && !isAtBot(event.message, onebot.selfId)) return;
+
+  const rawText = extractPlainText(event.message);
+  const hasImage = messageHasImage(event.message);
+  if (!rawText && !hasImage) return;
+
+  // 查询余额：私聊管理员，或白名单群内 @机器人
+  const isAdminUser = (config.privateAdmin?.userIds || []).includes(userId);
+  // 老张余额：明确要求查 + 提到 Claude / 老张 等（账户共用）
+  if (isLaozhangBalanceQuery(rawText)) {
+    if (!isGroup && isAdminUser) { queryLaozhangBalanceAndReply({ kind: 'private', targetId: userId }); return; }
+    if (isGroup) { queryLaozhangBalanceAndReply({ kind: 'group', targetId: groupId }); return; }
+  }
+  if (isBalanceQueryIntent(rawText)) {
+    if (!isGroup && isAdminUser) {
+      queryBalanceAndReply({ kind: 'private', targetId: userId });
+      return;
+    }
+    if (isGroup) {
+      queryBalanceAndReply({ kind: 'group', targetId: groupId });
+      return;
+    }
+  }
+
+  // 自然语言"帮我画/生成xxx图"自动走 GPT 生图（文生图 / 图生图，不走 DSH 模型）
+  // 私聊：仅管理员；群聊：白名单群内且已 @ 机器人（经过上方 @ 校验）
+  // 自然语言"帮我生成一个…的视频"走阿里云 Wan 3.0 视频生成（优先于生图判断）
+  // 私聊：仅管理员；群聊：白���单群内且已 @ 机器人
+  const vidCfg = videoConfig();
+  if (vidCfg.enabled && isVideoGenerationIntent(rawText) && (
+    (!isGroup && isAdminUser && vidCfg.privateNatural) || (isGroup && vidCfg.groupNatural)
+  )) {
+    log('info', `收到视频生成请求 ${isGroup ? '群' : '私'}#${isGroup ? groupId : userId} 来自 ${userId}: "${rawText.slice(0, 60)}"`);
+    handleVideoRequest(event, rawText, isAdminUser).catch((err) => log('error', '视频生成处理异常:', err.message));
+    return;
+  }
+
+  const imgCfg = imageConfig();
+  // 提到"视频"但没有明确要图片时，不走生图（例如"看这个视频""不要生成视频"）
+  const mentionsVideo = /视频|短片/.test(rawText) && !/图|画|照片|头像|壁纸|海报|表情包/.test(rawText);
+  const wantTextGen = !mentionsVideo && isImageGenerationIntent(rawText);
+  // 图生图：带图且文本表达"仿照/参照/照着/根据…生成/画/改"（参考图即消息里的图片）
+  const wantI2I = !mentionsVideo && hasImage && /(仿照|参照|照着|参考|模仿|根据|按)/.test(rawText) && /(生成|画|绘制|重画|改|做|换)/.test(rawText);
+  const naturalOk = imgCfg.enabled && (wantTextGen || wantI2I) && (
+    (!isGroup && isAdminUser && imgCfg.privateNatural) ||
+    (isGroup && imgCfg.groupNatural)
+  );
+  if (naturalOk) {
+    log('info', `收到自然语言${hasImage ? '图生图' : '文生图'}请求 ${isGroup ? '群' : '私'}#${isGroup ? groupId : userId} 来自 ${userId}: "${rawText.slice(0, 60)}"`);
+    handleImageRequest(event, rawText).catch((err) => log('error', '文生图处理异常:', err.message));
+    return;
+  }
+
+  // 解析触发模式：默认一律 flash；只有管理员私聊的 /deepdark 前缀才走 deep-root
+  const trigger = config.deepdark?.trigger || '/deepdark';
+  const triggerDeep = rawText.startsWith(trigger);
+
+  // /deepdark 放行判定：私聊仅管理员；群聊仅 deepdark.groupIds 里的群，
+  // 且默认在这些群里也只有管理员能触发（groupAllowAll=true 才放开给群员）。
+  if (triggerDeep) {
+    const gate = deepdarkGate(event, isAdminUser);
+    if (!gate.ok) {
+      if (isGroup) {
+        if (gate.reason === 'group-disabled') {
+          log('info', `群聊 ${trigger} 未开放，拦截: 群${groupId} 来自 ${userId}`);
+          onebot.sendGroupMsg(groupId, `本群未开启 ${trigger}，需要 deep 模式请私聊我。`);
+        } else {
+          // 已开放的群里非管理员触发：静默忽略，只记日志，避免群里刷提示
+          log('info', `忽略非管理员 ${trigger} 请求：群${groupId} 来自 ${userId}`);
+        }
+      } else {
+        log('info', `忽略非管理员 ${trigger} 请求：私聊 来自 ${userId}`);
+      }
+      return;
+    }
+    log('info', `${trigger} 放行: ${isGroup ? '群' + groupId : '私聊'} 来自 ${userId}`);
+  }
+
+  let useDeep = triggerDeep;
+  // 群里的 /deepdark 默认不展示思考过程（root 级推理贴到群里风险太高），
+  // 需要时把 deepdark.showReasoningInGroup 设 true。
+  let showReasoning = useDeep && config.deepdark?.showReasoning === true
+    && (!isGroup || config.deepdark?.showReasoningInGroup === true);
+
+  // 图片消息强制走 flash：deepseek-v4-pro 是纯文本模型，图片会被替换成占位符
+  if (hasImage && useDeep) {
+    log('info', '含图片消息：deep 模型不支持视觉，改用 flash 模型识图');
+    useDeep = false;
+    showReasoning = false;
+  }
+
+  // 提取有序内容块（文本 + 图片）
+  let blocks = await extractContentBlocks(event.message);
+
+  // 经 /deepdark 触发时，剥掉首个文本块开头的触发词（即使降级到 flash 也要剥）
+  if (triggerDeep) {
+    blocks = stripTriggerFromBlocks(blocks, trigger);
+  }
+  if (blocks.length === 0) return;
+
+  // 纯图片（无文字）时补一句默认引导，让模型知道要看图
+  const hasText = blocks.some((b) => b.type === 'text' && b.text.trim());
+  if (!hasText && blocks.some((b) => b.type === 'image')) {
+    blocks.unshift({ type: 'text', text: '请看看这张图片并回复。' });
+  }
+
+  // deepdark：中文思考引导
+  if (useDeep && showReasoning && config.deepdark?.reasoningLanguage) {
+    blocks.push({ type: 'text', text: `\n\n（请全程使用${config.deepdark.reasoningLanguage}进行思考和回复。）` });
+  }
+
+  // /deepdark 模式声明：触发词已被剥离，模型看不到它，很容易把请求当成"念暗号"
+  // 而只回一句"不认识这指令"，看起来像没执行。这里显式声明当前就是深度模式，直接干活。
+  if (useDeep) {
+    blocks.unshift({
+      type: 'text',
+      text: '【模式】/deepdark 深度模式已开启：本会话使用 deepseek-v4-pro，具备服务器 root 权限（danger-full-access）。'
+        + '触发词 /deepdark 已由桥接程序剥离，下面这条就是需要你执行的请求；'
+        + '不要声称不认识该指令、不要追问暗号、不要客套，直接执行并给出结果。\n',
+    });
+  }
+
+  // 群聊：标注发言人，并把最近群聊消息作为上下文
+  if (isGroup) {
+    blocks.unshift({ type: 'text', text: `【发言人】${ambientWho(event)}（QQ ${userId}）\n` });
+    if (ambient.length > 0) {
+      const lines = ambient
+        .map((m, i) => `${i + 1}. ${m.who}（QQ ${m.uid}）：${m.text}`)
+        .join('\n');
+      blocks.unshift({
+        type: 'text',
+        text: `【群聊最近消息｜每行一条，标注发言人；仅作上下文参考，不必逐条回应】\n${lines}\n【以上是不同群成员的发言，注意区分发言人；以下是当前需要你回应的消息】\n`,
+      });
+    }
+  }
+
+  // 出现“梁文峰/梁文谷”时注入术语定义
+  const liang = liangGlossaryBlock([rawText, ...ambient.map((m) => m.text)].join('\n'));
+  if (liang) blocks.unshift(liang);
+
+  // 选择实例：私聊 /deepdark -> deep-root；其余全部走 flash（群聊已停用 deep）
+  const dsh = useDeep ? deepDshRoot : normalDsh;
+  const ctxBase = sessionBaseId(event, useDeep);
+  const sessionId = makeSessionId(event, useDeep);
+  // skipVoice：/deepdark 触发的回复只发文字，不附哔哔啵啵语音
+  const reply = isGroup
+    ? { kind: 'group', targetId: groupId, skipVoice: triggerDeep }
+    : { kind: 'private', targetId: userId, skipVoice: triggerDeep };
+
+  log('info', `收到消息 ${useDeep ? '[deepdark]' : '[flash]'} ${event.message_type}#${isGroup ? groupId : userId} 来自 ${userId}: "${rawText.slice(0, 60)}"${hasImage ? ' [含图片]' : ''}`);
+
+  try {
+    await dsh.ensureStarted();
+  } catch (err) {
+    log('error', `实例启动失败 (${dsh.label}):`, err.message);
+    const tip = `（${dsh.label} 实例启动失败，请稍后重试）`;
+    if (isGroup) onebot.sendGroupMsg(groupId, tip);
+    else onebot.sendPrivateMsg(userId, tip);
+    return;
+  }
+
+  sessions.enqueue(sessionId, blocks, reply, dsh, showReasoning, ctxBase, event);
+}
+
+// ---------- 组装 ----------
+const normalDsh = new DshClient({ ...config.dsh, label: 'flash' });
+// 管理员私聊 /deepdark 专用：以 root 运行、cwd=/root，保留服务器级操作能力。
+// 群聊已停用 /deepdark（沙箱 deep 实例已删除），避免群聊上下文注入到 root agent。
+const deepDshRoot = new DshClient({
+  cwd: '/root',
+  provider: config.dsh.provider,
+  model: config.deepdark?.model || 'deepseek-v4-pro',
+  permissionMode: config.deepdark?.permissionMode || 'danger-full-access',
+  reasoningEffort: config.deepdark?.reasoningEffort || 'max',
+  label: 'deep-root',
+  asRoot: true,
+});
+const onebot = new OneBotClient(config.onebot.wsUrl);
+const sessions = new SessionManager(onebot);
+
+for (const dsh of [normalDsh, deepDshRoot]) {
+  dsh.onNotification((method, params) => {
+    if (method === 'session.event' && params) {
+      sessions.handleSessionEvent(params.sessionId, params.event);
+    } else if (method === 'session.status' && params) {
+      sessions.handleSessionStatus(params.sessionId, params.status);
+    }
+  });
+  dsh.onExit((label, code) => {
+    // 子进程没了，所有"等 idle"的遗弃标记都不会再有结果，直接清空
+    for (const st of sessions.sessions.values()) {
+      if (st.abandoned) { st.abandoned = false; st.abandonedAt = 0; }
+    }
+    if (label === 'flash') {
+      // flash 是主链路，退出就整链重启（systemd 拉起）
+      log('warn', `DSH sdk (${label}) 已退出，10 秒后重启桥接进程`);
+      setTimeout(() => process.exit(1), 10000);
+    } else {
+      // deep / deep-root 常驻后不再因它们退出而重启整链，避免一次崩溃中断所有人的会话
+      log('warn', `DSH sdk (${label}) 已退出 (code=${code})，下次 /deepdark 时自动重新拉起`);
+      dsh.child = null;
+      dsh.initialized = false;
+    }
+  });
+}
+
+onebot.onMessage(handleMessage);
+
+// 恢复上下文档位状态（放在自测入口之前，离线自测才能推演真实档位）
+loadContextState();
+
+// ---------- 离线自测 / 端到端验证入口（不连 QQ） ----------
+if (process.env.BRIDGE_SELFTEST || process.env.BRIDGE_E2E) {
+  globalThis.__bridgeTest = {
+    buildPersonaVideoPrompt, selectReferenceImages, loadPersonaRefForVideo,
+    mentionsPersona, normalizeImageRefs, recentImageCache, videoConfig, RECENT_IMAGE_SEND_MAX,
+    createVideoTask, waitVideoTask, downloadVideo, loadPersonaFiles,
+    videoPolicyErrorKind, animeifyReferenceImages, VIDEO_POLICY_TIP, wantsAnimeRefs, buildPlainVideoPrompt,
+    SessionManager, sessionBaseId, makeSessionId, resetSessionContext, isRefusalError, deepdarkGate,
+    isContextOverflowError, loadContextState, saveContextState, CONTEXT_STATE_PATH,
+    pickUsage, recordContextUsage, isVideoQuotaDenied, isBiliDownloadIntent, biliPending, triggerBiliDownload, replyDelayRange,
+    isImageGenerationIntent, isVideoGenerationIntent, classifyMediaIntent, mentionsReferencedImage, hasFreshContextImage,
+    BILI_URL_RE, resolveBiliUrl, extractBilibiliUrl,
+    contextGen, groupRecent, config,
+  };
+  const script = process.env.BRIDGE_SELFTEST === 'reset' ? 'reset-selftest.mjs'
+    : process.env.BRIDGE_SELFTEST === 'guard' ? 'guard-selftest.mjs'
+    : process.env.BRIDGE_SELFTEST === 'bili' ? 'bili-selftest.mjs'
+    : process.env.BRIDGE_SELFTEST === 'media' ? 'media-selftest.mjs'
+    : process.env.BRIDGE_SELFTEST === 'corpus' ? 'corpus-selftest.mjs'
+    : process.env.BRIDGE_E2E === 'fight' ? 'verify-e2e-fight.mjs'
+    : process.env.BRIDGE_E2E ? 'verify-e2e.mjs' : 'selftest.mjs';
+  await import(pathToFileURL(path.join(__dirname, script)).href);
+  process.exit(process.exitCode || 0);
+}
+
+// ---------- 启动 ----------
+log('info', '正在启动 QQ<->DSH 桥接...');
+const wlGroups = config.whitelist?.groupIds || [];
+if (wlGroups.length) log('info', `群白名单(群号): ${JSON.stringify(wlGroups)}`);
+else log('warn', '群白名单为空：所有群消息都会被静默忽略（只响应私聊与 B站等独立通道）。要恢复群聊，把群号填进 config.json 的 whitelist.groupIds');
+log('info', `普通模型: ${config.dsh.model}；${config.deepdark?.trigger || '/deepdark'} 前缀模型: ${config.deepdark?.model}`);
+const ddGroups = config.deepdark?.groupIds || [];
+log('info', `${config.deepdark?.trigger || '/deepdark'} 群放行: ${ddGroups.length ? JSON.stringify(ddGroups) + (config.deepdark?.groupAllowAll === true ? '（群员也可用）' : '（仅管理员）') : '全部群关闭（仅私聊管理员可用）'}`);
+if (imageConfig().enabled) {
+  log('info', `生图: 触发词 ${imageConfig().trigger}，模型 ${imageConfig().model}（老张 GPT 生图）${IMAGE_API_KEY ? '' : '—— 警告：未配置 LAOZHANG_API_KEY'}`);
+}
+if (videoConfig().enabled) {
+  const vc = videoConfig();
+  log('info', `视频: 模型 ${vc.model}${vc.fallbackModel ? '（备用 ' + vc.fallbackModel + '）' : ''}，${vc.resolution}，接口 ${vc.baseURL}/api/v1（阿里云百炼 Wan 3.0）${VIDEO_API_KEY ? '' : '—— 警告：未配置 DASHSCOPE_API_KEY'}`);
+}
+if (voiceConfig().enabled) {
+  const vc = voiceConfig();
+  const toneDesc = vc.toneMode && vc.toneMode !== 'keep' ? `，逐字改调 ${vc.toneMode}` : '';
+  const voiceDesc = vc.provider === 'dashscope'
+    ? `百炼TTS ${vc.model}，音色 ${vc.voiceId ? vc.voiceId.slice(-12) : '(未配置)'}${vc.workspaceId ? `，空间 ${vc.workspaceId}` : ''}，语速 ${vc.rate}${vc.rate > 2 ? '（接口上限 2.0 + atempo 自适应补速）' : ''}，音调 ${vc.pitch}${toneDesc}，失败回落哔哔啵啵`
+    : `哔哔啵啵（本地音节音），声线 ${vc.voice}`;
+  log('info', `语音通道: ${voiceDesc}，上限 ${vc.maxSeconds} 秒` +
+    `${vc.groupIds ? `，群 ${JSON.stringify(vc.groupIds)}` : '，全部白名单群'}${vc.privateUserIds ? `，私聊 ${JSON.stringify(vc.privateUserIds)}` : '，全部私聊'}` +
+    `${vc.skipDeepdark ? `，${config.deepdark?.trigger || '/deepdark'} 回复不发音` : ''}`);
+}
+if (biliConfig().enabled) {
+  const bc = biliConfig();
+  const qnLabel = BILI_QN_NAME[bc.quality] || `qn${bc.quality}`;
+  log('info', `B站视频自动回: ${bc.groupIds ? `仅群 ${JSON.stringify(bc.groupIds)}` : '全部白名单群'}，私聊${bc.privateEnabled ? '开启' : '关闭'}${bc.requireAt ? '，需 @ 机器人' : ''}，目标画质 ${qnLabel}${bc.cookie ? '（已配置登录态）' : (bc.quality > 64 ? '（未配置 SESSDATA，实际最高 720P）' : '')}，大小上限 ${bc.maxSizeMb}MB`);
+}
+// 周期清理 B站窗口/冷却/去重表：常驻进程不能让这些 Map 只增不减
+setInterval(() => {
+  const now = Date.now();
+  const win = biliConfig().intentWindowMs;
+  for (const [k, st] of [...biliPending]) {
+    if (st.card && now - st.card.at > win) delete st.card;
+    if (st.intent && now - st.intent.at > win) delete st.intent;
+    if (!st.card && !st.intent) biliPending.delete(k);
+  }
+  for (const [k, ts] of [...biliLastSendAt]) if (now - ts > 3600000) biliLastSendAt.delete(k);
+  for (const [u, ts] of [...biliSentUrls]) if (now - ts > 3600000) biliSentUrls.delete(u);
+}, 60000).unref?.();
+
+sweepDownloadDir().catch(() => {});
+sweepImageDir().catch(() => {});
+sweepVideoDir().catch(() => {});
+sweepVoiceDir(voiceConfig().voiceDir).catch(() => {});
+normalDsh.start();
+
+setTimeout(async () => {
+  try {
+    await normalDsh.initialize();
+    log('info', `flash DSH SDK 初始化成功 (${config.dsh.model})`);
+  } catch (err) {
+    // 留现场前先脱敏：堆栈里可能带 URL 查询串、key、token
+    const scrubErr = (text) => String(text)
+      .replace(/\b(sk-[A-Za-z0-9._-]{6,})/g, 'sk-***')
+      .replace(/((?:DEEPSEEK|LAOZHANG|DASHSCOPE|ALIYUN)[A-Z_]*\s*[=:]\s*)\S+/gi, '$1***')
+      .replace(/((?:token|cookie|authorization|apikey|api_key|key)\s*[=:]\s*)\S+/gi, '$1***');
+    const detail = scrubErr(`[${new Date().toISOString()}] DSH 初始化失败: ${err?.message || err}\n${err?.stack || ''}\n`);
+    const errFile = path.join(__dirname, '.last-init-error');
+    const failFile = path.join(__dirname, '.init-fail-count');
+    log('error', 'DSH SDK 初始化失败:', err.message);
+
+    let wroteErr = false;
+    try { writeFileSync(errFile, detail, { mode: 0o600 }); wroteErr = true; } catch (e2) {
+      log('warn', '写 .last-init-error 失败:', e2.message);
+    }
+    log('error', wroteErr
+      ? '已将脱敏现场写入 .last-init-error（启动成功会自动删除）；请检查 profile 配置 cordis.patch.yml 与 DEEPSEEK_API_KEY'
+      : '无法写入 .last-init-error（目录不可写），请直接看上面的报错');
+
+    // 无退避的 exit 会被 systemd 每 10s 拉起一次，形成无限重启循环；这里指数退避并计数
+    let fails = 0;
+    try { fails = Number(readFileSync(failFile, 'utf8')) || 0; } catch {}
+    fails += 1;
+    try { writeFileSync(failFile, String(fails), { mode: 0o600 }); } catch {}
+    const backoff = Math.min(300, 10 * Math.pow(2, fails - 1));
+    log('error', `连续第 ${fails} 次初始化失败，退避 ${backoff}s 后退出（3 次以上请人工介入）`);
+    setTimeout(() => process.exit(1), backoff * 1000);
+    return;
+  }
+
+  // 启动成功：清掉上一次的失败现场与计数
+  try { unlinkSync(path.join(__dirname, '.last-init-error')); } catch {}
+  try { unlinkSync(path.join(__dirname, '.init-fail-count')); } catch {}
+  onebot.connect();
+  // 内存升级到 4G 后：deep 系列预启动常驻，/deepdark 首条不用再等实例冷启动
+  if (config.deepdark?.prewarm !== false) {
+    setTimeout(() => {
+      for (const [label, inst] of [['deep-root', deepDshRoot]]) {
+        inst.ensureStarted()
+          .then(() => log('info', `${label} 实例已预启动（常驻）`))
+          .catch((err) => log('warn', `${label} 实例预启动失败（仍可在首次使用时拉起）:`, err.message));
+      }
+    }, 3000);
+  } else {
+    log('info', 'deep-root 按需启动（deepdark.prewarm=false）；群聊 /deepdark 已停用');
+  }
+}, 1000);
+
+// 优雅退出
+function shutdown() {
+  normalDsh.shutdown();
+  deepDshRoot.shutdown();
+  setTimeout(() => process.exit(0), 1500);
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);

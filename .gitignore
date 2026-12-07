@@ -1,0 +1,27 @@
+# 运行时与隐私数据（绝不入库）
+config.json
+config.json.bak-*
+alert.conf
+context-state.json
+.config-applied-hash
+.onebot-down
+.heartbeat
+.last-init-error
+.init-fail-count
+.quota-alert-ts
+
+# 备份与媒体
+*.bak
+*.bak-*
+voices/
+images/
+videos/
+downloads/
+persona/
+*.wav
+*.mp3
+*.mp4
+*.log
+
+node_modules/
+.DS_Store

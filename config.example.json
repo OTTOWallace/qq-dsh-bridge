@@ -1,0 +1,135 @@
+{
+  "onebot": {
+    "wsUrl": "ws://127.0.0.1:3001",
+    "reconnectDelayMs": 3000
+  },
+  "dsh": {
+    "cwd": "/var/lib/qqagent/workspace",
+    "provider": "deepseek-official",
+    "model": "deepseek-flash",
+    "allowRootFallback": false
+  },
+  "whitelist": {
+    "groupIds": []
+  },
+  "privateAdmin": {
+    "userIds": []
+  },
+  "deepdark": {
+    "trigger": "/deepdark",
+    "model": "deepseek-v4-pro",
+    "permissionMode": "danger-full-access",
+    "reasoningEffort": "max",
+    "showReasoning": true,
+    "reasoningLanguage": "中文",
+    "maxReasonLength": 0,
+    "prewarm": true,
+    "groupIds": [],
+    "groupAllowAll": false,
+    "showReasoningInGroup": true
+  },
+  "blacklist": {
+    "userIds": [],
+    "groupIds": []
+  },
+  "bilibili": {
+    "enabled": true,
+    "requireAt": false,
+    "groupIds": [],
+    "privateEnabled": false,
+    "cookie": "",
+    "downloadDir": "/root/qq-dsh-bridge/downloads",
+    "quality": 64,
+    "maxSizeMb": 300,
+    "downloadTimeoutMs": 600000,
+    "intentWindowMs": 60000,
+    "sendCooldownMs": 60000
+  },
+  "imageGen": {
+    "enabled": true,
+    "trigger": "/画图",
+    "requireAt": false,
+    "privateNatural": true,
+    "groupNatural": true,
+    "baseURL": "https://api2.laozhang.ai",
+    "model": "gpt-image-2",
+    "size": "1024x1024",
+    "n": 1,
+    "timeoutMs": 300000,
+    "maxConcurrent": 3,
+    "cooldownMs": 60000,
+    "imageDir": "/root/qq-dsh-bridge/images",
+    "contextImageBatchMinutes": 5,
+    "contextImageBurstGapSeconds": 60
+  },
+  "session": {
+    "perUserInGroup": false,
+    "maxContextMessages": 200,
+    "maxContextTokens": 90000,
+    "privateMaxContextMessages": 60,
+    "maxReplyLength": 4000,
+    "replyTimeoutMs": 300000,
+    "maxConcurrentTurns": 6,
+    "autoResetOnRefusal": true,
+    "autoResetOnContextError": true,
+    "privateRateLimitPerMin": 0,
+    "maxQueue": 8,
+    "replyDelayMs": [
+      600,
+      2000
+    ]
+  },
+  "videoGen": {
+    "enabled": true,
+    "privateNatural": true,
+    "groupNatural": true,
+    "baseURL": "https://dashscope.aliyuncs.com",
+    "model": "wan3.0-video",
+    "fallbackModel": "wan3.0-video-prime",
+    "resolution": "720P",
+    "seconds": 10,
+    "aspectRatio": "16:9",
+    "pollIntervalMs": 8000,
+    "maxConcurrent": 1,
+    "cooldownMs": 300000,
+    "dailyLimitPerUser": 3,
+    "videoDir": "/root/qq-dsh-bridge/videos",
+    "maxRefImages": 4,
+    "personaCrop": true,
+    "retryOnPolicy": true,
+    "maxPolicyRetry": 2
+  },
+  "voice": {
+    "enabled": true,
+    "voice": "fish",
+    "step": 0.13,
+    "sampleRate": 24000,
+    "maxSeconds": 55,
+    "voiceDir": "/root/qq-dsh-bridge/voices",
+    "groupIds": null,
+    "privateUserIds": null,
+    "skipDeepdark": true,
+    "provider": "dashscope",
+    "apiBaseURL": "https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer",
+    "model": "qwen-audio-3.1-tts-flash",
+    "voiceId": "",
+    "workspaceId": "",
+    "rate": 2,
+    "pitch": 1,
+    "instruction": "",
+    "charsPerSecond": 9,
+    "timeoutMs": 60000,
+    "maxConcurrency": 2,
+    "maxPending": 3,
+    "maxChunks": 3,
+    "toneMode": "all1"
+  },
+  "quotaAlert": {
+    "thresholdUsd": 2,
+    "cooldownMinutes": 360
+  },
+  "privateAllow": {
+    "mode": "all",
+    "userIds": []
+  }
+}
