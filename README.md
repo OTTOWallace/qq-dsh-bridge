@@ -113,7 +113,25 @@ bash selftest-all.sh    # 语法 + 四套离线自测 + 线上健康
 
 **想换厂商/换模型？** 看 [PROVIDERS.md](PROVIDERS.md)：生图走标准 OpenAI Images API（改配置即可换任意兼容服务）、视频走 DashScope 异步任务、TTS 是百炼专有接口、agent 模型在 DSH profile 里配。里面附了「让 AI 帮你改」的提示词模板。
 
-Web 配置面板是独立插件 [dsh-qq-panel](https://github.com/OTTOWallace/dsh-qq-panel)：运行在 dsh-web 进程里，通过 HTTP 读写 `config.json` 并重启本服务。**只绑本机或内网，不要暴露公网**。
+### 配置面板（可选，不装也能用）
+
+配套的 Web 面板是**独立仓库、可选组件**：[dsh-qq-panel](https://github.com/OTTOWallace/dsh-qq-panel)
+
+| | 装面板 | 不装面板 |
+| --- | --- | --- |
+| 桥接功能 | 全部可用 | **全部可用** |
+| 改配置 | 图形界面，88 个字段，白名单清空二次确认 + 版本乐观锁 | 手动 `vim config.json` + `systemctl restart` |
+| 代价 | 需要常驻 DSH Web（多一个进程和端口） | 无额外依赖 |
+
+**不装的话**，改配置就是三步：
+
+```bash
+vim /root/qq-dsh-bridge/config.json
+systemctl restart qq-dsh-bridge
+bash doctor.sh     # 【6】会检查"改了没重启"（对比配置内容指纹）
+```
+
+装了的话，记得**只绑本机或内网，不要暴露公网**（面板自带鉴权，但少一个暴露面总是好的）。
 
 ## 七、几个关键设计（如果你想改代码，先读这段）
 
