@@ -130,6 +130,7 @@
   },
   "privateAllow": {
     "mode": "all",
-    "userIds": []
+    "userIds": [],
+    "sensitiveRequireOwner": false
   }
 }

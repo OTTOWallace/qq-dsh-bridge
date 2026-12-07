@@ -113,6 +113,8 @@ const pa=c.privateAllow||{};
 const ob=c.session?.outbound||{};
 if(!wl.length) console.log("  ⚠ 群白名单为空：所有群消息都会被丢弃（只响应私聊）");
 else console.log("  ✓ 群白名单:", wl.length, "个群");
+if((pa.sensitiveRequireOwner)===true) console.log("  ✓ 生图/生视频仅限主人（sensitiveRequireOwner=true）");
+else console.log("  ⚠ 生图/生视频对任何私聊用户开放（sensitiveRequireOwner=false，可开）");
 if((pa.mode||"all")==="all") console.log("  ⚠ 私聊准入=all：任何 QQ 都能私聊触发模型（烧 token 风险），需要时切 allowlist");
 else console.log("  ✓ 私聊准入=allowlist，名单", (pa.userIds||[]).length, "人");
 console.log("  出站限流:", ob.enforce===true?"已启用拦截":"仅观测（不拦截）", "| 分钟", ob.perMinute||0, "条 / 小时", ob.perHour||0, "条");
