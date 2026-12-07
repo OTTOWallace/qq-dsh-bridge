@@ -106,6 +106,8 @@ bash selftest-all.sh    # 语法 + 四套离线自测 + 线上健康
 
 完整字段说明见 [REFERENCES.md](REFERENCES.md)。
 
+**想换厂商/换模型？** 看 [PROVIDERS.md](PROVIDERS.md)：生图走标准 OpenAI Images API（改配置即可换任意兼容服务）、视频走 DashScope 异步任务、TTS 是百炼专有接口、agent 模型在 DSH profile 里配。里面附了「让 AI 帮你改」的提示词模板。
+
 Web 配置面板是独立插件 [dsh-qq-panel](https://github.com/OTTOWallace/dsh-qq-panel)：运行在 dsh-web 进程里，通过 HTTP 读写 `config.json` 并重启本服务。**只绑本机或内网，不要暴露公网**。
 
 ## 七、几个关键设计（如果你想改代码，先读这段）
