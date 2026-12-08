@@ -20,7 +20,18 @@ export function sanitizeForSpeech(text) {
     .replace(/```[\s\S]*?```/g, '。')          // 代码块整段跳过
     .replace(/`[^`\n]*`/g, '')                 // 行内代码
     .replace(/\[CQ:[^\]]*\]/g, '')             // CQ 码
-    .replace(/https?:\/\/[^\s)）】>]+/g, '')    // 链接（说出来没意义）
+    // Markdown 链接先还原成文字，否则 [文字]() 的方括号会被念出来
+    .replace(/\[([^\]\n]{1,40})\]\((?:[^)\n]*)\)/g, '$1')
+    // 带协议的地址（http/https/file/ftp/ws…）——念出来是"冒号斜杠斜杠"，纯噪音
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s)）】>\u4e00-\u9fff]+/gi, '')
+    // 邮箱要在域名规则之前：否则 "a@qq.com" 会被删成 "a@"，留个孤零零的 @ 被念出来
+    .replace(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g, '')
+    // 不带协议的域名：b23.tv/xxx、www.example.com、example.cn/path
+    .replace(/\b(?:[a-z0-9-]+\.)+(?:com|cn|net|org|io|tv|me|cc|xyz|top|vip|app|dev|ai|co|info|site|online|link|club|shop|cloud|live)\b(?:\/[^\s)）】>\u4e00-\u9fff]*)?/gi, '')
+    // IPv4（含端口）
+    .replace(/\b\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?\b/g, '')
+    // 长十六进制串（文件名 / 哈希），会被逐字母念成乱码
+    .replace(/\b[0-9a-f]{16,}\b/gi, '')
     .replace(/^\s{0,3}#{1,6}\s+/gm, '')        // 标题
     .replace(/^\s*[-*+]\s+/gm, '')             // 列表符号
     .replace(/^\s*\d+\.\s+/gm, '')
