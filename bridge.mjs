@@ -2110,10 +2110,16 @@ async function handleImageRequest(event, prompt) {
     // 发送后延时清理本地图片文件
     setTimeout(() => { fsp.rm(file, { force: true }).catch(() => {}); }, 10 * 60 * 1000);
   } catch (err) {
-    const msg = '🎨 绘图失败：' + err.message.slice(0, 120);
-    if (isGroup) onebot.sendGroupMsg(groupId, msg);
-    else onebot.sendPrivateMsg(userId, msg);
-    log('error', `文生图失败 "${prompt.slice(0, 60)}":`, err.message);
+    const h = humanizeMediaError(err);
+    if (shouldAnnounceMediaError('image', h.key)) {
+      const msg = `🎨 绘图没成功：${h.tip}`;
+      if (isGroup) onebot.sendGroupMsg(groupId, msg);
+      else onebot.sendPrivateMsg(userId, msg);
+    } else {
+      log('info', `绘图失败（10 分钟内已提示过同类 ${h.key}，不重复刷屏）`);
+    }
+    // 真因留在日志：402/429/格式问题都从这里查
+    log('error', `文生图失败 "${prompt.slice(0, 60)}" [${h.key}]:`, err.message);
   }
   } finally {
     imageBusy--;
@@ -2557,9 +2563,15 @@ async function handleVideoRequest(event, text, isAdminUser) {
         '② 换成动画/表情包/物品图；③ 只让人设出镜（比如「你和这个场景」）。这次的次数不扣，可以马上重试。');
       lastVideoAt.delete(userId); // 审核失败不算冷却
     } else {
-      reply('🎬 视频生成失败：' + err.message.slice(0, 150));
+      // 技术错误翻译成人话；同类 10 分钟内只提示一次，真因照常进日志
+      const h = humanizeMediaError(err);
+      if (shouldAnnounceMediaError('video', h.key)) {
+        reply(`🎬 视频没生成成功：${h.tip}`);
+      } else {
+        log('info', `视频失败（10 分钟内已提示过同类 ${h.key}，不重复刷屏）`);
+      }
     }
-    log('error', `视频生成失败[${kind || 'other'}] "${text.slice(0, 60)}":`, err.message);
+    log('error', `视频生成失败[${kind || humanizeMediaError(err).key}] "${text.slice(0, 60)}":`, err.message);
   } finally {
     if (file) setTimeout(() => { fsp.rm(file, { force: true }).catch(() => {}); }, 10 * 60 * 1000);
   }
@@ -2732,6 +2744,45 @@ function hideSensitiveReasoning(reasoning) {
 }
 
 // =====================================================================
+// ---------- 媒体失败话术 ----------
+// 把 HTTP 402/429/超时 这类技术错误翻译成用户能懂的一句话；
+// 技术原文仍然完整写进日志（排障要看真因），只是不再原样甩给群友。
+const mediaErrorNoticeAt = new Map();   // 错误类别 -> 上次提示时间
+
+function humanizeMediaError(err) {
+  const raw = String(err?.message || err || '');
+  const s = Number(err?.status) || Number((raw.match(/HTTP\s*(\d{3})/) || raw.match(/\((\d{3})\)/) || [])[1]) || 0;
+  if (s === 402 || /FreeTierOnly|quota|insufficient|余额|额度|arrears/i.test(raw)) {
+    return { key: 'quota', tip: '额度用完了，过一阵或充值后再来' };
+  }
+  if (s === 429 || /rate.?limit|too many|频繁|busy/i.test(raw)) {
+    return { key: 'rate', tip: '请求太频繁，等一两分钟再来' };
+  }
+  if (s === 401 || s === 403 || /unauthor|invalid.{0,6}key|鉴权|认证|forbidden/i.test(raw)) {
+    return { key: 'auth', tip: '接口认证没过，这是配置问题，不是你操作的问题' };
+  }
+  if (/超时|timeout|ETIMEDOUT|aborted|socket hang up/i.test(raw)) {
+    return { key: 'timeout', tip: '等太久没等到结果，可能卡住了，稍后再试' };
+  }
+  if (/policy|审核|sensitive|违规|risk/i.test(raw)) {
+    return { key: 'policy', tip: '内容被上游审核挡了，换个说法或换张图试试' };
+  }
+  if (/ENOSPC|no space|磁盘/i.test(raw)) {
+    return { key: 'disk', tip: '服务器磁盘满了，得先清理一下' };
+  }
+  return { key: 'other', tip: '这次没成功，稍后再试' };
+}
+
+/** 同类媒体失败 10 分钟内只对用户说一次，避免重试时刷屏（日志不受影响） */
+function shouldAnnounceMediaError(kind, key) {
+  const id = `${kind}:${key}`;
+  const now = Date.now();
+  const last = mediaErrorNoticeAt.get(id) || 0;
+  if (now - last < 10 * 60 * 1000) return false;
+  mediaErrorNoticeAt.set(id, now);
+  return true;
+}
+
 // ---------- 出站限流 ----------
 // 对端项目在发送层有"条数/字数/每分钟/每小时"四道上限；我们原来只有单条字数。
 // 这里补一套滑窗统计：默认 enforce=false 只观测（超阈值打日志），确认阈值合理后再开拦截。

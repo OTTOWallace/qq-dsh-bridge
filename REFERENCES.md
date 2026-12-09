@@ -155,7 +155,7 @@ Drop-in：`/etc/systemd/system/qq-dsh-bridge.service.d/memory.conf` → `DSH_SDK
 | 媒体产物 | 发送后 10 分钟删本地文件；启动时 sweep 残留 | bridge.mjs |
 | B站下载目录 | 启动 sweep + 发送后 10 分钟清理 | bridge.mjs |
 | `.bak` 备份 | 已 git 化，历史备份移出到 `/root/backup-before-cleanup-<date>/` | — |
-| 会话文件 | **无自动清理**（见已知坑 #8） | `/var/lib/qqagent/sessions/` |
+| 会话文件 | `sessions-cleanup.sh`：**默认 dry-run 只报告**，`--apply` 归档到 `/root/archive-sessions/<时间戳>/`，`--purge` 才真删；cron 每周一 09:00 出一份占用报告 | `/root/qq-dsh-bridge/sessions-cleanup.sh` + `/etc/cron.d/qq-sessions-report` |
 
 ## 八之四、带外告警
 
@@ -265,7 +265,7 @@ bash selftest-all.sh
 5. **QQ 账号被冻结**：高频媒体消息（尤其语音）+ 秒回是典型诱因。相关旋钮：`session.replyDelayMs`、`voice.groupIds`、`bilibili.sendCooldownMs`。冻结时 NapCat 日志是 `Login Error ErrType:1 ErrCode:3`，需要手机端手动解冻后重新扫码。
 6. **降权失效**：`qqagent` 用户不存在时会静默以 root 跑。已加硬断言（`dsh.allowRootFallback` 可显式放行）。
 7. **sessions 属主**：`/var/lib/qqagent/sessions` 里出现 root 属主条目会导致 agent 扫盘 EACCES，全群哑火。watchdog 会自愈。
-8. **会话文件不自动清理**：`/var/lib/qqagent/sessions/` 每换代就多一个目录，目前靠人手动删。量级每小时几 MB，暂不致命，但半年后会到 GB 级。
+8. **会话文件不自动清理**：`/var/lib/qqagent/sessions/` 每换代就多一个目录。现有 `sessions-cleanup.sh`（默认只报告）与周报 cron，但**没有自动删**——删错了记忆就回不来，所以这一步留给人决定。
 9. **掉线日志风暴**（已修）：早期断线固定 3 秒重连且每次都打日志，QQ 冻结那晚一小时刷 1100+ 条。现在指数退避（3→60s）+ 每 10 次一条。
 10. **NapCat WebUI 不遵守 host 配置**：`webui.json` 写 127.0.0.1 但实际监听 0.0.0.0，已用 iptables 兜底。
 11. **没有带外告警**：QQ 掉线/冻结时机器人自己发不出消息，只能靠人发现。doctor.sh 能看状态，但没有主动推送渠道。（已补：见八之四）
