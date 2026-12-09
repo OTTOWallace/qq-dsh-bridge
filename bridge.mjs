@@ -655,7 +655,24 @@ async function downloadImage(url) {
  *  - ffmpeg 走管道不落盘；超时/非零退出/输出更大 一律原样返回
  *  - maxBytes=0（默认）时整段跳过，与改动前完全一致
  */
+// ffmpeg 并发闸：群内连发几张 3000×4000 会同时起多个 ffmpeg，单机能被顶住。
+// 排队而不是丢弃（缩放本身很快，排队比重新下载便宜）。
+let ffmpegRunning = 0;
+const FFMPEG_MAX_CONCURRENT = 2;
+
+async function withFfmpegSlot(fn) {
+  while (ffmpegRunning >= FFMPEG_MAX_CONCURRENT) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  ffmpegRunning++;
+  try { return await fn(); } finally { ffmpegRunning--; }
+}
+
 function runFfmpegPipe(args, inputBuf, timeoutMs = 10000) {
+  return withFfmpegSlot(() => runFfmpegPipeInner(args, inputBuf, timeoutMs));
+}
+
+function runFfmpegPipeInner(args, inputBuf, timeoutMs = 10000) {
   return new Promise((resolve, reject) => {
     let p;
     try { p = spawn('ffmpeg', args, { stdio: ['pipe', 'pipe', 'pipe'] }); }
@@ -670,6 +687,8 @@ function runFfmpegPipe(args, inputBuf, timeoutMs = 10000) {
       if (size > 24 * 1024 * 1024) { finish(reject, new Error('ffmpeg 输出过大')); return; }
       chunks.push(c);
     });
+    // stderr 必须消费：ffmpeg 写得快时没人读会阻塞管道，进程卡住不退出
+    p.stderr.on('data', () => {});
     p.on('error', (err) => finish(reject, err));
     p.on('close', (code) => {
       if (done) return;

@@ -79,6 +79,42 @@ if [ -n "${avail:-}" ]; then
   fi
 fi
 
+# ---------- 重启熔断 ----------
+# 五家评审里四家点名的头号隐患：写锁连续失败 → shutdown → watchdog 见心跳停 → 重启 →
+# 再撞锁 → 循环。每次重启吞掉所有在途请求，还会刷屏告警。
+# 熔断：10 分钟内自动拉起 3 次就停手，保持停机 + 发告警，等人来解。
+RESTART_LOG="/root/qq-dsh-bridge/.restart-history"
+HALT_FLAG="/root/qq-dsh-bridge/.restart-halted"
+
+if [ -f "$HALT_FLAG" ]; then
+  logger -t qq-dsh-watchdog "熔断中，跳过自动操作（删 $HALT_FLAG 可恢复）"
+  exit 0
+fi
+
+restart_budget_ok() {
+  now=$(date +%s)
+  if [ -f "$RESTART_LOG" ]; then
+    awk -v now="$now" '$1 > now-600' "$RESTART_LOG" > "$RESTART_LOG.tmp" 2>/dev/null && mv "$RESTART_LOG.tmp" "$RESTART_LOG"
+  fi
+  n=$(wc -l < "$RESTART_LOG" 2>/dev/null || echo 0)
+  case "$n" in ''|*[!0-9]*) n=0 ;; esac
+  if [ "$n" -ge 3 ]; then
+    echo "$now" > "$HALT_FLAG"
+    hb_age=$(( ( $(date +%s%3N) - $(cat /root/qq-dsh-bridge/.heartbeat 2>/dev/null || echo 0) ) / 1000 ))
+    /root/qq-dsh-bridge/notify.sh "QQ 桥接连续重启被熔断" \
+      "10 分钟内已自动拉起 ${n} 次，已停止自动重启，避免反复吞掉在途请求。
+
+当前：$(systemctl is-active qq-dsh-bridge) / 心跳年龄 ${hb_age}s
+
+处理：journalctl -u qq-dsh-bridge -n 100 找根因，修好后执行
+  rm -f $HALT_FLAG $RESTART_LOG && systemctl start qq-dsh-bridge
+解除熔断。" || true
+    logger -t qq-dsh-watchdog "重启熔断触发（10 分钟内 ${n} 次），已停止自动拉起"
+    return 1
+  fi
+  return 0
+}
+
 # ---------- 事件循环心跳 ----------
 [ -f "$HB" ] || exit 0
 last=$(cat "$HB" 2>/dev/null || echo 0)
@@ -86,7 +122,11 @@ case "$last" in ''|*[!0-9]*) exit 0 ;; esac
 now_ms=$(date +%s%3N)
 stale=$(( (now_ms - last) / 1000 ))
 if [ "$stale" -gt 240 ]; then
+  if ! restart_budget_ok; then
+    exit 1
+  fi
   logger -t qq-dsh-watchdog "bridge 心跳停滞 ${stale}s（内存/事件循环卡死），重启服务自愈"
+  date +%s > "$RESTART_LOG"
   date +%s%3N > "$HB"
   systemctl restart qq-dsh-bridge
 fi
