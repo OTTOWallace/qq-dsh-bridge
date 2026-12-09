@@ -636,6 +636,73 @@ async function downloadImage(url) {
 }
 
 // 把一段 CQ image 数据解析成 SDK 图片块（base64 + mimeType）
+/**
+ * 大图等比缩小后再送给模型。
+ * 手机原图 3000×4000 直接 base64 过去：请求体巨大、token 浪费、偶发超限。
+ * 四家评审一致建议做这一层，要点也都照做：
+ *  - 只缩不放（长边已小于 maxEdge 就不动）
+ *  - JPEG/WebP→JPEG，PNG→PNG（转 JPEG 会把透明区域变成黑底）
+ *  - ffmpeg 走管道不落盘；超时/非零退出/输出更大 一律原样返回
+ *  - maxBytes=0（默认）时整段跳过，与改动前完全一致
+ */
+function runFfmpegPipe(args, inputBuf, timeoutMs = 10000) {
+  return new Promise((resolve, reject) => {
+    let p;
+    try { p = spawn('ffmpeg', args, { stdio: ['pipe', 'pipe', 'pipe'] }); }
+    catch (err) { reject(err); return; }
+    const chunks = [];
+    let size = 0;
+    let done = false;
+    const finish = (fn, arg) => { if (!done) { done = true; clearTimeout(timer); p.kill('SIGKILL'); fn(arg); } };
+    const timer = setTimeout(() => finish(reject, new Error('ffmpeg 超时')), timeoutMs);
+    p.stdout.on('data', (c) => {
+      size += c.length;
+      if (size > 24 * 1024 * 1024) { finish(reject, new Error('ffmpeg 输出过大')); return; }
+      chunks.push(c);
+    });
+    p.on('error', (err) => finish(reject, err));
+    p.on('close', (code) => {
+      if (done) return;
+      if (code !== 0 || !chunks.length) { finish(reject, new Error(`ffmpeg 退出码 ${code}`)); return; }
+      done = true; clearTimeout(timer);
+      resolve(Buffer.concat(chunks));
+    });
+    p.stdin.on('error', () => {});   // 上游提前退出时避免 EPIPE 崩溃
+    p.stdin.end(inputBuf);
+  });
+}
+
+async function shrinkImageBuf(buf, mimeType) {
+  const cfg = config.imageGen?.shrink || {};
+  const maxBytes = Number(cfg.maxBytes) || 0;
+  if (!maxBytes) return null;                        // 关闭
+  if (buf.length <= maxBytes) return null;           // 未超阈值
+  if (!/^image\/(jpeg|jpg|png|webp)$/i.test(mimeType)) return null;  // 动图等不碰
+  const maxEdge = Math.max(256, Math.min(2048, Number(cfg.maxEdge) || 1024));
+  const wantPng = /png/i.test(mimeType);             // 保透明，避免转 JPEG 变黑底
+  // 管道输入必须显式声明格式，否则 ffmpeg 探测不到（实测直接 exit 1）
+  const inFmt = /png/i.test(mimeType) ? 'png_pipe'
+    : /webp/i.test(mimeType) ? 'webp_pipe'
+      : 'jpeg_pipe';
+  const args = [
+    '-hide_banner', '-loglevel', 'error',
+    '-f', inFmt, '-i', 'pipe:0',
+    '-vf', `scale='min(${maxEdge},iw)':-2`,
+    '-f', 'image2pipe', '-vcodec', wantPng ? 'png' : 'mjpeg',
+  ];
+  if (!wantPng) args.push('-q:v', '4');
+  try {
+    const out = await runFfmpegPipe(args, buf);
+    if (!out || !out.length || out.length >= buf.length) return null;   // 没变小就不替换
+    const newMime = wantPng ? 'image/png' : 'image/jpeg';
+    log('info', `图片已缩放 ${Math.round(buf.length / 1024)}KB → ${Math.round(out.length / 1024)}KB（长边≤${maxEdge}）`);
+    return { buf: out, mimeType: newMime };
+  } catch (err) {
+    log('warn', `图片缩放失败，改用原图：${err.message}`);
+    return null;
+  }
+}
+
 async function resolveImageBlock(data) {
   if (!data) return null;
   // 1) 直接给了 base64
@@ -643,7 +710,8 @@ async function resolveImageBlock(data) {
     const buf = Buffer.from(data.base64, 'base64');
     const mime = detectImageMime(buf);
     if (!mime) return null;
-    return { type: 'image', data: buf.toString('base64'), mimeType: mime };
+    const shrunk = await shrinkImageBuf(buf, mime);
+    return { type: 'image', data: (shrunk?.buf || buf).toString('base64'), mimeType: shrunk?.mimeType || mime };
   }
   // 2) 本地文件（data.file 或 data.url 为绝对路径时直接读）
   const localPath = (typeof data.file === 'string' && data.file.startsWith('/') && data.file)
@@ -652,7 +720,10 @@ async function resolveImageBlock(data) {
     try {
       const buf = readFileSync(localPath);
       const mime = detectImageMime(buf);
-      if (mime) return { type: 'image', data: buf.toString('base64'), mimeType: mime };
+      if (mime) {
+        const shrunk = await shrinkImageBuf(buf, mime);
+        return { type: 'image', data: (shrunk?.buf || buf).toString('base64'), mimeType: shrunk?.mimeType || mime };
+      }
     } catch {}
   }
   // 3) 下载远程 url
@@ -660,7 +731,10 @@ async function resolveImageBlock(data) {
     const buf = await downloadImage(data.url);
     if (buf) {
       const mime = detectImageMime(buf);
-      if (mime) return { type: 'image', data: buf.toString('base64'), mimeType: mime };
+      if (mime) {
+        const shrunk = await shrinkImageBuf(buf, mime);
+        return { type: 'image', data: (shrunk?.buf || buf).toString('base64'), mimeType: shrunk?.mimeType || mime };
+      }
       log('warn', '图片下载成功但格式不支持，已跳过');
     } else {
       log('warn', `图片下载失败，已跳过: ${data.url.slice(0, 80)}`);
