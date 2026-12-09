@@ -25,7 +25,7 @@ import fsp from 'node:fs/promises';
 import readline from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
-import { buildVoiceWav, buildDashscopeWav, splitForSpeech, writeVoiceFile, sweepVoiceDir } from './voice.mjs';
+import { buildVoiceWav, buildDashscopeWav, splitForSpeech, writeVoiceFile, sweepVoiceDir, sanitizeForSpeech } from './voice.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_PATH = path.join(__dirname, 'config.json');
@@ -330,24 +330,41 @@ class OneBotClient {
     this.messageHandler = null;
     this.selfId = null;
     this.lastAck = 0;      // 最近一次收到 OneBot 任意消息的时间戳
-    this.heartbeat = null; // 心跳定时器
+    this.heartbeat = null;      // 心跳定时器（常驻，不随重连重建）
+    this.epoch = 0;             // 连接代际：每次新建/强制重连递增，旧回调据此失效
+    this.reconnectTimer = null; // 全局唯一的重连定时器
+    this.connectStartedAt = 0;  // 本次握手开始时间（用于 CONNECTING 超时判定）
   }
 
   connect() {
     // 心跳必须与 ws 解耦：OneBot/QQ 掉线时 ws 连不上，若心跳也停，watchdog 会
     // 判定"事件循环卡死"并每 5 分钟杀一次桥接（2026-12-07 事故的放大器）。
     this._startHeartbeat();
-    this.ws = new WebSocket(this.wsUrl);
-    this.ws.onopen = () => {
+    // 防重入：已有一条在连接中/已连上时不再新建。
+    // 2026-12-09 事故：进程里挂了 3 条 ws，NapCat 对每条连接独立广播 → 一张图被回三遍。
+    if (this.ws && (this.ws.readyState === WebSocket.CONNECTING || this.ws.readyState === WebSocket.OPEN)) {
+      return;
+    }
+    const epoch = ++this.epoch;
+    const ws = new WebSocket(this.wsUrl);
+    this.ws = ws;
+    this.wsEpoch = epoch;
+    this.connectStartedAt = Date.now();
+    const stale = () => epoch !== this.epoch;   // 旧一代连接的回调一律不再生效
+
+    ws.onopen = () => {
+      if (stale()) return;
+      clearTimeout(this.reconnectTimer); this.reconnectTimer = null;
       log('info', 'OneBot WebSocket 已连接', this.wsUrl);
       this.lastAck = Date.now();
       this.reconnectFailures = 0;
       this.closeCount = 0;
       try { if (existsSync(ONEBOT_DOWN_FILE)) { unlinkSync(ONEBOT_DOWN_FILE); log('info', 'OneBot 恢复连接，清除 .onebot-down'); } } catch {}
       // 主动获取机器人自身 QQ 号，避免 lifecycle 事件丢失导致 @ 判定失效
-      this.ws.send(JSON.stringify({ action: 'get_login_info', params: {} }));
+      try { ws.send(JSON.stringify({ action: 'get_login_info', params: {} })); } catch {}
     };
-    this.ws.onmessage = (e) => {
+    ws.onmessage = (e) => {
+      if (stale()) return;
       this.lastAck = Date.now(); // 收到任何消息都视为连接存活
       let data;
       try { data = JSON.parse(e.data); } catch { return; }
@@ -371,7 +388,9 @@ class OneBotClient {
         });
       }
     };
-    this.ws.onclose = () => {
+    ws.onclose = () => {
+      // 旧一代连接的关闭事件要忽略：否则它会给当前健康连接排一次多余重连
+      if (stale()) return;
       // 不要停心跳：断线期间正是需要心跳继续更新，否则 watchdog 判定"卡死"并每 5 分钟杀一次。
       // 重连用指数退避（3s→6s→…→60s），日志每 10 次一条：
       // 实测 QQ 掉线时固定 3 秒重连 + 每次都打日志，一小时能刷 1100+ 条。
@@ -381,12 +400,22 @@ class OneBotClient {
       if (this.closeCount % 10 === 1) {
         log('warn', `OneBot WebSocket 断开（第 ${this.closeCount} 次），${Math.round(delay / 1000)}s 后重连；持续断线请查 NapCat 与 QQ 登录状态`);
       }
-      setTimeout(() => this.connect(), delay);
+      this._scheduleReconnect(delay);
     };
-    this.ws.onerror = (e) => {
+    ws.onerror = (e) => {
+      if (stale()) return;
       this.reconnectFailures = (this.reconnectFailures || 0) + 1;
       if (this.reconnectFailures % 20 === 1) log('error', 'OneBot WebSocket 错误:', e.message || e);
     };
+  }
+
+  /** 全类只留一个重连定时器：重复排程会同时建出两条连接（12-09 事故的成因之一） */
+  _scheduleReconnect(delay) {
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect();
+    }, delay);
   }
 
   // 心跳看门狗：每 30s 主动 ping 一次 get_login_info，超过 75s 无任何回应判定假死并强制重连
@@ -395,10 +424,17 @@ class OneBotClient {
     this.heartbeat = setInterval(() => {
       // 事件循环存活标记：卡死（内存/swap 打满）时这里不再更新，外部看门狗据此重启进程
       fsp.writeFile('/root/qq-dsh-bridge/.heartbeat', String(Date.now())).catch(() => {});
-      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      const rs = this.ws ? this.ws.readyState : WebSocket.CLOSED;
+      // CONNECTING 不算故障：握手期可能慢于一个心跳周期，此时强制重连会拆掉正在建立的连接，
+      // 反而制造"反复重建"的风暴。只有卡住超过 20 秒才拆。
+      const handshakeStuck = rs === WebSocket.CONNECTING && Date.now() - (this.connectStartedAt || 0) > 20000;
+      if (rs === WebSocket.CONNECTING && !handshakeStuck) {
+        return;   // 正在握手，本轮心跳只写存活标记
+      }
+      if (rs !== WebSocket.OPEN) {
         this.reconnectFailures = (this.reconnectFailures || 0) + 1;
         if (this.reconnectFailures % 10 === 1) {
-          log('warn', `OneBot 持续不可达（第 ${this.reconnectFailures} 次心跳检出）：检查 NapCat 与 QQ 登录状态（扫码登录会中断 ws）`);
+          log('warn', `OneBot 持续不可达（第 ${this.reconnectFailures} 次心跳检出${handshakeStuck ? '，握手超时' : ''}）：检查 NapCat 与 QQ 登录状态（扫码登录会中断 ws）`);
         }
         // 落一个标记文件：超过 10 分钟不可达就写时间戳，由 watchdog.sh 发带外邮件（桥接自己发不出消息）
         if (this.reconnectFailures >= 20) {
@@ -426,6 +462,11 @@ class OneBotClient {
   }
 
   _forceReconnect() {
+    // 取消待执行的重连，避免"心跳强制重连"与"onclose 排的重连"同时建出两条连接。
+    // 不用固定时长的锁：连接慢于锁时长时会重入，快于锁时长时又会吞掉合法重连。
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    this.epoch = (this.epoch || 0) + 1;   // 旧连接的四个回调全部作废
     const old = this.ws;
     this.ws = null;
     if (old) {
@@ -1136,6 +1177,17 @@ function imageConfig() {
   };
 }
 
+/** 高成本能力（生图/生视频/TTS）是否对本条消息放行。
+ *  config.privateAllow.sensitiveRequireOwner=true 时，私聊只有管理员能用这些能力；
+ *  默认 false = 维持现状（谁私聊都能触发）。群聊本来就过白名单 + 须 @，不在此列。 */
+function sensitiveAllowed(event) {
+  const pa = config.privateAllow || {};
+  if (pa.sensitiveRequireOwner !== true) return true;
+  if (event.message_type !== 'private') return true;
+  const owners = config.privateAdmin?.userIds || [];
+  return owners.includes(event.user_id);
+}
+
 // 判断文本是否表达了"生成图片"的意图（自然语言，私聊管理员/群聊 @ 触发）
 /** 生图/生视频意图统一分类（四家模型两轮收敛方案）。
  *  返回 { kind: 'image' | 'video' | 'none', why }
@@ -1751,6 +1803,12 @@ async function selectReferenceImages(event, prompt, opts = {}) {
 let imageBusy = 0;
 const lastImageAt = new Map(); // userId -> 上次成功/提交时间戳（冷却）
 async function handleImageRequest(event, prompt) {
+  if (!sensitiveAllowed(event)) {
+    log('info', `生图被 owner 策略拦下（privateAllow.sensitiveRequireOwner=true）: 用户 ${event.user_id}`);
+    if (event.message_type === 'group') onebot.sendGroupMsg(event.group_id, '🎨 私聊里这个功能只对主人开放～');
+    else onebot.sendPrivateMsg(event.user_id, '🎨 这个功能只对主人开放～');
+    return;
+  }
   const cfg = imageConfig();
   const isGroup = event.message_type === 'group';
   const userId = event.user_id;
@@ -2089,6 +2147,12 @@ async function animeifyReferenceImages(uris) {
 }
 
 async function handleVideoRequest(event, text, isAdminUser) {
+  if (!sensitiveAllowed(event)) {
+    log('info', `视频被 owner 策略拦下（privateAllow.sensitiveRequireOwner=true）: 用户 ${event.user_id}`);
+    if (event.message_type === 'group') onebot.sendGroupMsg(event.group_id, '🎬 私聊里这个功能只对主人开放～');
+    else onebot.sendPrivateMsg(event.user_id, '🎬 这个功能只对主人开放～');
+    return;
+  }
   const cfg = videoConfig();
   const isGroup = event.message_type === 'group';
   const userId = event.user_id;
@@ -3254,7 +3318,29 @@ function logWhitelistSkip(groupId) {
   log('warn', `群 ${groupId} 不在白名单，消息已忽略（whitelist.groupIds=${JSON.stringify(config.whitelist?.groupIds || [])}）`);
 }
 
+// 消息级去重（第二道防线）：连接层修好后正常情况下用不到，
+// 但只要上游重投、或多连接残留，这里能保证同一 message_id 只处理一次。
+const seenMessageIds = new Map();   // message_id -> 首次处理时间
+
+function isDuplicateMessage(event) {
+  // 键要带 self_id + 会话维度：不同机器人/不同会话的 message_id 可能重叠，只用 id 会误丢
+  const id = event?.message_id;
+  if (id === undefined || id === null) return false;      // 没有 id 就无法去重，放行
+  const key = `${event.self_id ?? ''}:${event.message_type ?? ''}:${event.group_id ?? ''}:${event.user_id ?? ''}:${id}`;
+  const now = Date.now();
+  if (seenMessageIds.size > 800) {
+    for (const [k, ts] of seenMessageIds) if (now - ts > 300_000) seenMessageIds.delete(k);
+  }
+  if (seenMessageIds.has(key)) {
+    log('warn', `重复消息已丢弃 message_id=${id}（同一条被投递了多次）`);
+    return true;
+  }
+  seenMessageIds.set(key, now);
+  return false;
+}
+
 async function handleMessage(event) {
+  if (isDuplicateMessage(event)) return;
   const isGroup = event.message_type === 'group';
   const userId = event.user_id;
   const groupId = event.group_id;
@@ -3618,6 +3704,7 @@ if (process.env.BRIDGE_SELFTEST || process.env.BRIDGE_E2E) {
     isContextOverflowError, loadContextState, saveContextState, CONTEXT_STATE_PATH,
     pickUsage, recordContextUsage, isVideoQuotaDenied, isBiliDownloadIntent, biliPending, triggerBiliDownload, replyDelayRange,
     isImageGenerationIntent, isVideoGenerationIntent, classifyMediaIntent, mentionsReferencedImage, hasFreshContextImage,
+    sanitizeForSpeech,
     BILI_URL_RE, resolveBiliUrl, extractBilibiliUrl,
     contextGen, groupRecent, config,
   };
