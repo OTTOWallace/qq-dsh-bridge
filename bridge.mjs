@@ -365,10 +365,25 @@ class OneBotClient {
       try { ws.send(JSON.stringify({ action: 'get_login_info', params: {} })); } catch {}
     };
     ws.onmessage = (e) => {
-      if (stale()) return;
+      if (stale()) {
+        // 旧一代连接的推送：丢弃属于正常，但要把"消息确实到过这里却没用上"记下来，
+        // 否则排查时只能看到"没收到消息"，分不清是上游没推还是这边吞了。
+        try {
+          const d = JSON.parse(e.data);
+          if (d.post_type === 'message') {
+            log('warn', `丢弃旧连接推送的消息 message_id=${d.message_id}（连接代际 ${epoch} ≠ 当前 ${this.epoch}）`);
+          }
+        } catch {}
+        return;
+      }
       this.lastAck = Date.now(); // 收到任何消息都视为连接存活
       let data;
       try { data = JSON.parse(e.data); } catch { return; }
+      // 入站诊断：记录每条消息的原始段类型，便于区分"没收到"与"收到了但没解析出图"
+      if (data.post_type === 'message') {
+        const segs = Array.isArray(data.message) ? data.message.map((x) => x?.type).join(',') : typeof data.message;
+        log('info', `入站 #${data.message_id} 段=[${segs}]`);
+      }
       if (data.echo && this.pendingActions?.has(data.echo)) {
         const p = this.pendingActions.get(data.echo);
         this.pendingActions.delete(data.echo);
@@ -1822,6 +1837,45 @@ function burstSlice(candidates, want) {
 
 // 选出本次要传给上游接口的参考图（生图 / 视频共用同一套来源判定）
 // limit：本接口最多带几张（生图 4 张，Wan 参考图最多 10 张）
+// 用户文字里是否明确在指代图片（四家建议：不能无条件注入，要有明确指代信号）
+const IMAGE_REF_RE = /(这张|那张|这幅|那幅|上图|下图|图中|图里|图片里|这个图|刚才(的|那)?图|前面(的|那)?图|截图|照片|看图|看到这张|分析(这张|一下这张)|识别(这张|一下))/;
+
+function wantsLookAtImage(text) {
+  return IMAGE_REF_RE.test(String(text || ''));
+}
+
+// data URI → DSH 图像块
+function dataUriToBlock(uri) {
+  const m = /^data:([^;,]+);base64,(.+)$/.exec(String(uri || ''));
+  if (!m) return null;
+  return { type: 'image', mimeType: m[1], data: m[2] };
+}
+
+/**
+ * 对话场景补图：优先级 = 明确引用的那条 > 同会话同发送者最近一张。
+ * 默认不取群内**别人**发的图（隐私 + 串图风险），只在用户明确引用时才用。
+ * 最多 1 张：多图会显著增加 token 与延迟，需要比对时用户会说"对比这几张"。
+ */
+async function pickVisionImages(event, blocks) {
+  const text = blocks.filter((b) => b.type === 'text').map((b) => b.text).join(' ');
+  const quoted = event.quoted;
+  if (quoted?.kind === 'image' && Array.isArray(quoted.images) && quoted.images.length) {
+    const uris = await extractReferenceImages(quoted.images, 1);
+    if (uris.length) return uris;
+  }
+  // 没有显式指代词时，允许"紧接着发图"的情形：同发送者 90 秒内的最后一张图也算指代
+  // （用户常见行为：先发图，再单独发一句"解答这道题"，不会特意写"这张图"）
+  if (!wantsLookAtImage(text)) {
+    const hit = recentImageCache.get(`${chatKeyOf(event)}:${event.user_id}`);
+    const last = hit?.items?.[hit.items.length - 1];
+    if (!last || Date.now() - last.at > 90000) return [];
+  }
+  const uris = await extractReferenceImages(event.message, 1);   // 双保险（本条其实没图）
+  if (uris.length) return uris;
+  const cached = await pickContextImages(event, 1);              // 同发送者最近一张（受 TTL 限制）
+  return cached.length ? await extractReferenceImages(cached.map((c) => ({ type: 'image', data: c.data })), 1) : [];
+}
+
 // 返回 { uris: string[], source: 'inline'|'context'|'none', problem: null|'missing'|'range:<越界序号>:<可用张数>' }
 async function selectReferenceImages(event, prompt, opts = {}) {
   // opts: { limit, ttlMs, batchMs } —— 视频素材常是"先发图、过一会儿再下指令"，
@@ -3674,6 +3728,22 @@ async function handleMessage(event) {
 
   // 提取有序内容块（文本 + 图片）
   let blocks = await extractContentBlocks(event.message);
+
+  // 对话看图：本条消息里没有图，但从上下文能确定用户在看图时，补一张真实图像块。
+  // 之前只有生图/视频路径会取上下文图，导致"先发图、再 @ 问这张图是什么"时模型只看到
+  // ambient 里那个 [图片] 文字占位符（四家会诊确认的根因）。
+  if (!blocks.some((b) => b.type === 'image')) {
+    try {
+      const visionUris = await pickVisionImages(event, blocks);
+      for (const uri of visionUris) {
+        const b = dataUriToBlock(uri);
+        if (b) blocks.push(b);
+      }
+      if (visionUris.length) log('info', `对话看图：补入 ${visionUris.length} 张上下文图片`);
+    } catch (err) {
+      log('warn', '对话看图补图失败:', err.message);
+    }
+  }
 
   // 经 /deepdark 触发时，剥掉首个文本块开头的触发词（即使降级到 flash 也要剥）
   if (triggerDeep) {
