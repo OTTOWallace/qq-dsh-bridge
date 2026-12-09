@@ -2968,7 +2968,11 @@ class SessionManager {
       }
     }
     if (this.activeTurns >= config.session.maxConcurrentTurns) {
-      setTimeout(() => this._drain(sessionId), 1000);
+      // 每会话只保留一个"等容量"定时器，否则每条入站消息都会新建一条 1s 定时器链
+      if (!st.drainTimer) {
+        st.drainTimer = setTimeout(() => { st.drainTimer = null; this._drain(sessionId); }, 1000);
+        if (st.drainTimer.unref) st.drainTimer.unref();
+      }
       return;
     }
     const item = st.queue.shift();
@@ -2996,25 +3000,29 @@ class SessionManager {
       // 会话已持久化，重启后会自动恢复上下文。
       if (err.fatal) {
         log('error', `会话 ${sessionId} 判定 DSH 卡死（${err.message}），触发桥接自愈重启`);
-        shutdown();
+        shutdown(1);
         return;
       }
       if (/already owned by an active write handle/.test(err.message)) {
         // 不再立刻重启：重启会连带吞掉该会话队列里所有在途请求（含其它群）。
         // 先标记该会话为"等 DSH 结束"，把消息放回队列尾巴，稍后重试；
         // 只有连续多次仍拿不到锁（说明 DSH 侧真卡死）才升级为自愈重启。
-        st.lockRetries = (st.lockRetries || 0) + 1;
+        // 计数按"连续"语义：距上次锁冲突超过 10 分钟则重新计数，避免跨天累计把偶发冲突放大成自愈重启
+        const nowLock = Date.now();
+        st.lockRetries = (nowLock - (st.lastLockAt || 0) > 10 * 60 * 1000) ? 1 : (st.lockRetries || 0) + 1;
+        st.lastLockAt = nowLock;
         log('warn', `会话 ${sessionId} 写锁被占用（第 ${st.lockRetries} 次），等 DSH 结束后重试`);
         if (st.lockRetries >= 3) {
           log('error', `会话 ${sessionId} 连续 ${st.lockRetries} 次拿不到写锁，判定 DSH 卡死，触发自愈重启`);
-          shutdown();
+          shutdown(1);
           return;
         }
         st.abandoned = true;
         st.abandonedAt = Date.now();
         // 把这条放回队列头等下次 idle 再试（不丢消息）。注意队列在 st.queue 上，不是 this.queues。
         try { st.queue.unshift(item); } catch (e) { log('warn', '消息回队失败:', e.message); }
-        this._finish(sessionId, null);
+        // silent：只清状态、不复述空回复（否则群里会收到「（无回复内容）」）
+        this._finish(sessionId, null, { silent: true });
         return;
       }
       // 上下文超限 / 传输断流（CDN reset、413、context length 等）：
@@ -3090,10 +3098,12 @@ class SessionManager {
     }
   }
 
-  _finish(sessionId, overrideTexts) {
+  _finish(sessionId, overrideTexts, opts = {}) {
     const st = this.sessions.get(sessionId);
     if (!st || !st.running) return;
     if (st.timer) { clearTimeout(st.timer); st.timer = null; }
+    // 只有"真正完成一轮"才清零锁冲突计数；超时(abandoned)与静默重试不算
+    if (!opts.silent && !st.abandoned) st.lockRetries = 0;
 
     let finalText;
     let didReset = false;
@@ -3154,7 +3164,8 @@ class SessionManager {
     st.reasonings = [];
     this.activeTurns = Math.max(0, this.activeTurns - 1);
 
-    if (st.reply) this._sendReply(st.reply, finalText);
+    if (st.reply && !opts.silent) this._sendReply(st.reply, finalText);
+    else if (st.reply && opts.silent) log('info', `会话 ${sessionId} 静默收尾（不回消息，队列已有后续）`);
     st.reply = null;
 
     setImmediate(() => this._drain(sessionId));
@@ -4156,11 +4167,19 @@ setTimeout(async () => {
   }
 }, 1000);
 
-// 优雅退出
-function shutdown() {
-  normalDsh.shutdown();
-  deepDshRoot.shutdown();
-  setTimeout(() => process.exit(0), 1500);
+// 优雅退出：code=0 表示正常停机（SIGTERM/人工），code=1 表示自愈重启
+// 幂等：多个会话可能同时判定 fatal，重复调用只执行一次
+let shuttingDown = false;
+function shutdown(code = 0) {
+  if (shuttingDown) {
+    log('warn', `重复触发 shutdown(${code})，已忽略`);
+    return;
+  }
+  shuttingDown = true;
+  log('warn', `准备退出（exit code=${code}）`);
+  try { normalDsh.shutdown(); } catch (e) { log('warn', '关闭 flash 实例异常:', e.message); }
+  try { deepDshRoot.shutdown(); } catch (e) { log('warn', '关闭 deep 实例异常:', e.message); }
+  setTimeout(() => process.exit(code), 1500);
 }
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+process.on('SIGINT', () => shutdown(0));
+process.on('SIGTERM', () => shutdown(0));
