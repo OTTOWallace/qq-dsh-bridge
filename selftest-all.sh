@@ -28,6 +28,8 @@ line
 echo "【2.8/5】生图/视频意图自测"
 cd "$BR" && BRIDGE_SELFTEST=media timeout 90 node bridge.mjs 2>&1 | grep -E "^✗|全部通过|失败" || fail=1
 cd "$BR" && BRIDGE_SELFTEST=corpus timeout 90 node bridge.mjs 2>&1 | grep -E "^应|^不应|全部通过|失败" | head -3
+# reset 自测：审核拒答 / 上下文重置语义。曾经长期未纳入回归且一跑就崩，现在是幂等的相对断言。
+cd "$BR" && BRIDGE_SELFTEST=reset timeout 120 node bridge.mjs 2>&1 | grep -E "✗|通过 [0-9]+ 项|全部通过|失败" | tail -2 || fail=1
 
 line
 echo "【3/5】面板服务端自测"

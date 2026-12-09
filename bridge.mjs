@@ -426,6 +426,16 @@ class OneBotClient {
       if (this.closeCount % 10 === 1) {
         log('warn', `OneBot WebSocket 断开（第 ${this.closeCount} 次），${Math.round(delay / 1000)}s 后重连；持续断线请查 NapCat 与 QQ 登录状态`);
       }
+      // 连接断开：所有等回包的 callApi 都不可能再收到响应了（echo 无法配对），
+      // 必须在这里统一 reject，否则 Promise 永久悬挂、超时定时器也白留。
+      if (this.pendingActions && this.pendingActions.size) {
+        const n = this.pendingActions.size;
+        for (const [, p] of this.pendingActions) {
+          try { p.reject(new Error('OneBot 连接已断开')); } catch {}
+        }
+        this.pendingActions.clear();
+        log('warn', `连接断开，清理 ${n} 个等待回包的请求`);
+      }
       this._scheduleReconnect(delay);
     };
     ws.onerror = (e) => {
@@ -2971,8 +2981,21 @@ class SessionManager {
         return;
       }
       if (/already owned by an active write handle/.test(err.message)) {
-        log('error', `会话 ${sessionId} 写锁泄漏，触发桥接自愈重启`);
-        shutdown();
+        // 不再立刻重启：重启会连带吞掉该会话队列里所有在途请求（含其它群）。
+        // 先标记该会话为"等 DSH 结束"，把消息放回队列尾巴，稍后重试；
+        // 只有连续多次仍拿不到锁（说明 DSH 侧真卡死）才升级为自愈重启。
+        st.lockRetries = (st.lockRetries || 0) + 1;
+        log('warn', `会话 ${sessionId} 写锁被占用（第 ${st.lockRetries} 次），等 DSH 结束后重试`);
+        if (st.lockRetries >= 3) {
+          log('error', `会话 ${sessionId} 连续 ${st.lockRetries} 次拿不到写锁，判定 DSH 卡死，触发自愈重启`);
+          shutdown();
+          return;
+        }
+        st.abandoned = true;
+        st.abandonedAt = Date.now();
+        // 把这条放回队列头等下次 idle 再试（不丢消息）。注意队列在 st.queue 上，不是 this.queues。
+        try { st.queue.unshift(item); } catch (e) { log('warn', '消息回队失败:', e.message); }
+        this._finish(sessionId, null);
         return;
       }
       // 上下文超限 / 传输断流（CDN reset、413、context length 等）：

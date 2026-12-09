@@ -9,24 +9,38 @@ const bad = [];
 const check = (name, cond, extra = '') => (cond ? ok.push(name) : bad.push(`${name}${extra ? ' — ' + extra : ''}`));
 
 // ---------- ① id 代数 ----------
+// 代数工具：断言不写死绝对代数（context-state 每次运行都会递增，写死就不幂等）
+const genOf = (id) => Number((String(id).match(/-[rg](\d+)$/) || [])[1] || 1);
+const baseGen = (e) => genOf(T.makeSessionId(e, false));
+
 const priv = { message_type: 'private', user_id: 7001 };
 const grp = { message_type: 'group', group_id: 8801, user_id: 7001 };
 
 check('私聊基础 id', T.sessionBaseId(priv, false) === 'flash-private-7001', T.sessionBaseId(priv, false));
 check('群聊基础 id（全群共享）', T.sessionBaseId(grp, false) === 'flash-group-8801', T.sessionBaseId(grp, false));
-check('私聊第 1 代不带后缀', T.makeSessionId(priv, false) === 'flash-private-7001', T.makeSessionId(priv, false));
-check('群聊第 1 代带 -g1', T.makeSessionId(grp, false) === 'flash-group-8801-g1', T.makeSessionId(grp, false));
+// 代数语义：第 1 代不带后缀，第 2 代起带 -rN。不能写死"一定不带后缀"——
+// context-state 会累积，跑过几轮之后本来就该带后缀。
+{
+  const g = baseGen(priv);
+  const idNow = T.makeSessionId(priv, false);
+  check('私聊第 1 代不带后缀 / 后续代带 -rN',
+    g === 1 ? idNow === 'flash-private-7001' : new RegExp(`-r${g}$`).test(idNow),
+    `代数 ${g} → ${idNow}`);
+}
+const gStart = baseGen(grp);
+check('群聊第 1 代带 -g1 后缀', /-g\d+$/.test(T.makeSessionId(grp, false)), T.makeSessionId(grp, false));
 
 // ---------- ② 重置 ----------
+const pStart = baseGen(priv);          // 必须在重置前取基线
 T.resetSessionContext('flash-private-7001', priv);
-check('私聊重置后落到 -r2', T.makeSessionId(priv, false) === 'flash-private-7001-r2', T.makeSessionId(priv, false));
-check('私聊再重置到 -r3', T.resetSessionContext('flash-private-7001', priv) === 3);
-check('私聊再取 id 为 -r3', T.makeSessionId(priv, false) === 'flash-private-7001-r3', T.makeSessionId(priv, false));
+check('私聊重置后代数 +1', baseGen(priv) === pStart + 1, `${pStart}→${baseGen(priv)}`);
+check('私聊再重置代数再 +1', T.resetSessionContext('flash-private-7001', priv) === pStart + 2, String(pStart + 2));
+check('私聊再取 id 代数一致', baseGen(priv) === pStart + 2, `${pStart + 2} vs ${baseGen(priv)}`);
 
 T.groupRecent.set(8801, [{ who: 'x', uid: 1, text: '脏上下文', ts: Date.now() }]);
 T.recentImageCache.set('g8801:7001', { at: Date.now(), items: [{ at: Date.now(), data: {} }] });
 T.resetSessionContext('flash-group-8801', grp);
-check('群聊重置后 -g2', T.makeSessionId(grp, false) === 'flash-group-8801-g2', T.makeSessionId(grp, false));
+check('群聊重置后代数 +1', baseGen(grp) === gStart + 1, `${gStart}→${baseGen(grp)}`);
 check('群聊重置清掉 ambient 缓冲', T.groupRecent.has(8801) === false);
 check('群聊重置清掉图片缓存', T.recentImageCache.has('g8801:7001') === false);
 
@@ -37,6 +51,9 @@ check('不误判 EACCES', T.isRefusalError({ message: 'EACCES: permission denied
 check('不误判空错误', T.isRefusalError(null) === false);
 
 // ---------- ④ SessionManager 端到端 ----------
+// 关掉拟人化延迟：发送侧有 600~2000ms 随机延迟，测试不能依赖真实时间
+// （否则断言要么拿不到结果，要么等待会打乱后续用例的代数前提）
+T.config.session.replyDelayMs = [0, 0];
 const sent = [];
 const stub = {
   sendPrivateMsg: (id, text) => sent.push({ kind: 'private', id, text }),
@@ -44,7 +61,7 @@ const stub = {
 };
 const fakeDsh = { label: 'test', prompt: async () => { throw new Error('should not prompt'); } };
 const mgr = new T.SessionManager(stub);
-const sid = T.makeSessionId(priv, false); // flash-private-7001-r3
+const sid = T.makeSessionId(priv, false);   // 当前代（不再假设是 r3）
 const st = mgr.getState(sid, fakeDsh);
 st.running = true;
 st.collecting = true;
@@ -54,19 +71,24 @@ st.reply = { kind: 'private', targetId: 7001, skipVoice: true };
 st.texts = [];
 st.lastError = { code: 'CONTENT_REFUSED', message: 'DeepSeek refused to answer under its content safety review' };
 mgr._finish(sid, null);
+await new Promise((r) => setImmediate(r));   // _sendReply 走微任务链，冲一次队列
 
 check('拒答时给用户发了提示', sent.length === 1 && /安全审核/.test(sent[0]?.text || ''), JSON.stringify(sent).slice(0, 160));
-check('拒答后私聊代数继续递增', T.makeSessionId(priv, false) === 'flash-private-7001-r4', T.makeSessionId(priv, false));
+const rBeforeRefusal = genOf(sid);
+check('拒答后私聊代数继续递增', baseGen(priv) === rBeforeRefusal + 1, `${rBeforeRefusal}→${baseGen(priv)}`);
 
 // 普通空回复（无审核错误）不应重置
-const sid2 = T.makeSessionId(priv, false); // r4
+const sid2 = T.makeSessionId(priv, false);
 const st2 = mgr.getState(sid2, fakeDsh);
 st2.running = true; st2.collecting = true; st2.ctxBase = 'flash-private-7001'; st2.event = priv;
 st2.reply = { kind: 'private', targetId: 7001, skipVoice: true };
 st2.texts = []; st2.lastError = null;
 mgr._finish(sid2, null);
-check('非审核的空回复不重置代数', T.makeSessionId(priv, false) === 'flash-private-7001-r4', T.makeSessionId(priv, false));
-check('非审核空回复仍是"无回复内容"', /无回复内容/.test(sent[1]?.text || ''), JSON.stringify(sent[1]).slice(0, 120));
+await new Promise((r) => setImmediate(r));
+
+const rBeforeEmpty = genOf(sid2);
+check('非审核的空回复不重置代数', baseGen(priv) === rBeforeEmpty, `${rBeforeEmpty} vs ${baseGen(priv)}`);
+check('非审核空回复仍是"无回复内容"', /无回复内容/.test(sent[1]?.text || ''), (sent[1] ? JSON.stringify(sent[1]) : '无第二条发送').slice(0, 120));
 
 // ---------- ⑤ /deepdark 放行 ----------
 const ddCfg = T.config.deepdark;
