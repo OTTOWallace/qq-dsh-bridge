@@ -1,8 +1,9 @@
 # QQ ↔ DeepSeek Harness 桥接
 
-> **这是四个 AI 模型共同完成的项目。**
-> 设计、评审与问题定位由 **DeepSeek**、**Claude**、**GPT**、**Gemini** 四家交叉完成（互相评审、互相挑错）；
-> 代码实现、回归测试与线上运维由主控 agent 执行；人类作者负责搭建环境、提出需求与最终验收。
+> **这是五个 AI 模型共同完成的项目。**
+> 设计、评审与问题定位由 **DeepSeek**、**Claude**、**GPT**、**Gemini**、**Qwen**（阿里 qwen4-max）五家交叉完成
+> （互相评审、互相挑错，多轮会诊）；代码实现、回归测试与线上运维由主控 agent 执行；
+> 人类作者负责搭建环境、提出需求与最终验收。
 > 详细分工与"AI 协作开发"的如实说明见 [AUTHORS.md](AUTHORS.md)。
 
 把 QQ 群和私聊接到 [DeepSeek Harness](https://github.com/deepseek-ai/dsh) agent 上，并附带语音、生图、生视频、B站搬运等能力。
