@@ -333,6 +333,7 @@ class OneBotClient {
     this.heartbeat = null;      // 心跳定时器（常驻，不随重连重建）
     this.epoch = 0;             // 连接代际：每次新建/强制重连递增，旧回调据此失效
     this.reconnectTimer = null; // 全局唯一的重连定时器
+    this.pendingActions = new Map(); // echo -> {resolve,reject}，用于 callApi 等回包
     this.connectStartedAt = 0;  // 本次握手开始时间（用于 CONNECTING 超时判定）
   }
 
@@ -368,6 +369,16 @@ class OneBotClient {
       this.lastAck = Date.now(); // 收到任何消息都视为连接存活
       let data;
       try { data = JSON.parse(e.data); } catch { return; }
+      if (data.echo && this.pendingActions?.has(data.echo)) {
+        const p = this.pendingActions.get(data.echo);
+        this.pendingActions.delete(data.echo);
+        if (data.status === 'failed' || (data.retcode !== undefined && data.retcode !== 0)) {
+          p.reject(new Error(data.message || data.wording || `retcode=${data.retcode}`));
+        } else {
+          p.resolve(data);
+        }
+        return;
+      }
       if (data.post_type === 'meta_event' && data.meta_event_type === 'lifecycle') {
         this.selfId = data.self_id;
         log('info', 'OneBot 已就绪, self_id =', this.selfId);
@@ -501,6 +512,30 @@ class OneBotClient {
       return;
     }
     this.ws.send(JSON.stringify({ action, params }));
+  }
+
+  /** 带 echo 的请求-响应调用：需要拿回包时用（如 get_msg 取被引用消息）。
+   *  OneBot 11 规定回包带同一个 echo 字段，据此把响应配对回 Promise。 */
+  callApi(action, params, timeoutMs = 8000) {
+    return new Promise((resolve, reject) => {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        reject(new Error('OneBot 未连接'));
+        return;
+      }
+      const echo = `q${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+      this.pendingActions.set(echo, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (this.pendingActions.delete(echo)) reject(new Error(`OneBot ${action} 超时（${timeoutMs}ms）`));
+      }, timeoutMs);
+      if (timer.unref) timer.unref();
+      try {
+        this.ws.send(JSON.stringify({ action, params, echo }));
+      } catch (err) {
+        this.pendingActions.delete(echo);
+        clearTimeout(timer);
+        reject(err);
+      }
+    });
   }
 }
 
@@ -1596,6 +1631,60 @@ function firstImageSegmentData(cqMessage) {
 }
 
 // 记录本条消息中的全部图片（按出现顺序追加，同一会话同一成员保留最近 N 张）
+/**
+ * 引用（回复）消息里的图片不在本条 event.message 里，只有一个 reply 段。
+ * 用 get_msg 取回被引用的原消息，把其中的图片段接进本条，后续图片上下文/意图判断就自然生效了。
+ * 失败不抛：取不到就维持原样（此时才需要提示用户"原图单独发一条"）。
+ */
+async function hydrateQuotedImages(event) {
+  const segs = Array.isArray(event.message) ? event.message : [];
+  const replySeg = segs.find((s) => s && s.type === 'reply');
+  event.quoted = null;
+  if (!replySeg) return { kind: 'none' };
+  const quotedId = replySeg.data?.id ?? replySeg.data?.message_id;
+  if (quotedId === undefined || quotedId === null || quotedId === '') return { kind: 'none' };
+
+  let res = null;
+  let lastErr = null;
+  // 临时性错误（超时 / 断线）静默重试一次；永久错误（撤回 / 不存在 / 无权限）不重试
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      res = await onebot.callApi('get_msg', { message_id: quotedId }, 6000);
+      break;
+    } catch (err) {
+      lastErr = err;
+      const transient = /超时|未连接|ECONN|socket/i.test(err.message || '');
+      if (!transient) break;
+      await new Promise((r) => setTimeout(r, 300));
+    }
+  }
+  if (!res) {
+    log('warn', `取被引用消息失败（message_id=${quotedId}）：${lastErr?.message || '未知'}`);
+    event.quoted = { id: quotedId, kind: 'failed', retryable: /超时|未连接/i.test(lastErr?.message || '') };
+    return { kind: 'failed', reason: lastErr?.message };
+  }
+
+  const qsegs = Array.isArray(res.data?.message) ? res.data.message : [];
+  const imgs = qsegs.filter((x) => x && x.type === 'image');
+  // 被引用的是语音/视频/文件：不是"图片没跟过来"，而是类型不同，不该误导用户
+  const otherKind = qsegs.map((x) => x?.type).find((t) => ['record', 'video', 'file', 'forward'].includes(t));
+
+  if (imgs.length) {
+    // 独立字段，不并进 event.message：否则会被 rememberIncomingImage 记成"当前发送者刚发的图"，
+    // 污染 recentImageCache / groupImageCache，导致「图1/图2」「用最后一张」指错。
+    // 存完整消息段（{type:'image',data:{...}}），与 extractReferenceImages 的输入格式一致
+    event.quoted = { id: quotedId, kind: 'image', images: imgs, sender: res.data?.sender?.user_id };
+    log('info', `引用消息解析到 ${imgs.length} 张图（被引用 message_id=${quotedId}）`);
+    return { kind: 'image', count: imgs.length };
+  }
+  if (otherKind) {
+    event.quoted = { id: quotedId, kind: 'other', mediaType: otherKind };
+    return { kind: 'other', mediaType: otherKind };
+  }
+  event.quoted = { id: quotedId, kind: 'text' };
+  return { kind: 'text' };
+}
+
 function rememberIncomingImage(event) {
   const list = allImageSegmentData(event.message);
   if (!list.length) return;
@@ -1740,16 +1829,21 @@ async function selectReferenceImages(event, prompt, opts = {}) {
   const maxN = Math.max(1, Math.min(10, Number(opts.limit) || RECENT_IMAGE_SEND_MAX));
   const ttlMs = Number(opts.ttlMs) > 0 ? Number(opts.ttlMs) : null;
   const inline = await extractReferenceImages(event.message, maxN);
+  // 引用（回复）消息里的图：放在 inline 之后、缓存之前。
+  // 优先于 recentImageCache —— 用户明确引用了哪张就用哪张，绝不能悄悄换成"群里最后一张"。
+  const quotedUris = await extractReferenceImages(event.quoted?.images || [], maxN);
   const ordinals = referencedOrdinals(prompt);
   const wantsRef = mentionsReferencedImage(prompt) || ordinals.length > 0 || mentionsMultipleImages(prompt);
-  const source = inline.length ? 'inline' : wantsRef ? 'context' : 'none';
+  const source = inline.length ? 'inline' : quotedUris.length ? 'quoted' : wantsRef ? 'context' : 'none';
   if (source === 'none') return { uris: [], source, problem: null };
 
   // 统一成 [{ at, uri? , data? }]：内联图直接有 uri，上下文图是待解析的 CQ 段
   const now = Date.now();
   let pools = inline.length
     ? inline.map((uri) => ({ at: now, uri }))
-    : await pickContextImages(event, RECENT_IMAGE_KEEP, ttlMs);
+    : quotedUris.length
+      ? quotedUris.map((uri) => ({ at: now, uri, source: 'quoted' }))
+      : await pickContextImages(event, RECENT_IMAGE_KEEP, ttlMs);
   let effectiveSource = source;
   if (!pools.length && source === 'context') {
     pools = await pickGroupImages(event, RECENT_IMAGE_KEEP, ttlMs);
@@ -3373,6 +3467,11 @@ async function handleMessage(event) {
   if (isGroup) {
     const groupIds = config.whitelist?.groupIds || [];
     if (!groupIds.includes(groupId)) { logWhitelistSkip(groupId); return; }
+  }
+
+  // 引用消息：先把被引用那条里的图片取回来，再进图片上下文（否则 @ 机器人 + 引用图片时会"看不到图"）
+  if (Array.isArray(event.message) && event.message.some((s) => s && s.type === 'reply')) {
+    try { await hydrateQuotedImages(event); } catch (err) { log('warn', '引用消息解析异常:', err.message); }
   }
 
   // 记录本条消息里的图片（含未 @ 机器人的群图片），供后续"照着这张图改"引用
