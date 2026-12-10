@@ -536,7 +536,29 @@ class OneBotClient {
       log('warn', 'OneBot 未连接，无法发送', action);
       return;
     }
-    this.ws.send(JSON.stringify({ action, params }));
+    // 不再 fire-and-forget：NapCat 的 QQ 内核会返回 sendMsg timeout（12-10 事故：消息
+    // 实际没送达，但桥接不知道，用户看到的是"不回复"）。现在带 echo 等回包，检查 retcode，
+    // 失败重试一次并把失败写进日志（重试仍失败会发带外告警，避免静默丢消息）。
+    this.callApi(action, params, 15000)
+      .then((r) => {
+        if (r && r.retcode !== undefined && r.retcode !== 0) {
+          throw new Error(`retcode ${r.retcode}: ${r.message || r.wording || ''}`);
+        }
+      })
+      .catch(async (err) => {
+        log('warn', `发送失败 ${action}: ${err.message}，2s 后重试一次`);
+        await new Promise((r) => setTimeout(r, 2000));
+        try {
+          const r2 = await this.callApi(action, params, 15000);
+          if (r2 && r2.retcode !== undefined && r2.retcode !== 0) {
+            throw new Error(`retcode ${r2.retcode}: ${r2.message || ''}`);
+          }
+          log('info', `${action} 重试成功`);
+        } catch (err2) {
+          log('error', `${action} 重试仍失败: ${err2.message}（这条消息可能没送达）`);
+          sendAlert(`消息发送失败 ${action}`, `重试后仍失败：${err2.message}\n目标：${JSON.stringify(params).slice(0, 200)}`);
+        }
+      });
   }
 
   /** 带 echo 的请求-响应调用：需要拿回包时用（如 get_msg 取被引用消息）。
@@ -855,6 +877,20 @@ function biliConfig() {
     requireAt: c.requireAt === true,
     groupIds,
     privateEnabled: c.privateEnabled === true, // 私聊是否也自动回视频（默认关：只认群）
+    // 私聊白名单（fail-closed）：空数组 = 私聊一律不处理 B站；只有这里的人能用
+    privateAllowList: Array.isArray(c.privateAllowList)
+      ? c.privateAllowList.map((x) => Number(x)).filter((x) => Number.isFinite(x))
+      : [],
+    // 私聊里"发了链接、隔一会儿才说要下载/分析"的候选窗口（群聊仍是 60s）
+    privateCacheTtlMs: Number(c.privateCacheTtlMs) > 0 ? Number(c.privateCacheTtlMs) : 600000,
+    // 视频分析（五家评审定稿：字幕优先+抽帧兜底，按时长 4/6/8 帧，默认长边 768，首版不接 ASR）
+    analyze: {
+      enabled: c.analyze?.enabled !== false,
+      maxDurationSec: Number(c.analyze?.maxDurationSec) > 0 ? Number(c.analyze.maxDurationSec) : 1800,
+      maxBytes: Number(c.analyze?.maxBytes) > 0 ? Number(c.analyze.maxBytes) : 300 * 1024 * 1024,
+      maxEdge: Number(c.analyze?.maxEdge) > 0 ? Number(c.analyze.maxEdge) : 768,
+      cooldownMs: Number(c.analyze?.cooldownMs) >= 0 ? Number(c.analyze.cooldownMs) : 30000,
+    },
     cookie: typeof c.cookie === 'string' ? c.cookie.trim() : '', // 可选登录态：SESSDATA=xxx（未登录最高 720P）
     downloadDir: c.downloadDir || '/root/qq-dsh-bridge/downloads',
     quality: c.quality || 64,
@@ -875,6 +911,103 @@ function biliScopeAllowed(event) {
     return cfg.groupIds.includes(Number(event.group_id));
   }
   return cfg.privateEnabled === true;
+}
+
+// ---------- 私聊 B站：按需下载 / 视频分析 ----------
+// 五家评审定稿的语义：
+//   裸链接或卡片 → 只登记候选，不下载（"我不说就不下"）
+//   说「下载/发我/搬运」→ 下载并发视频
+//   说「分析/你怎么看/讲了什么」→ 抽帧+元数据送去视觉模型作答（不发文件）
+// 安全：fail-closed，privateAllowList 为空时私聊一律不处理。
+
+const privateBiliRef = new Map();   // 私聊 key -> { url, bvid, title, ts, msgId }
+
+const BILI_ANALYZE_RE = /(分析|解读|总结|讲(了|的)?(什么|啥)|(说|聊)(了)?(什么|啥)|内容(是)?什么|你怎么看|怎么看|评价|怎么样|值不值|看懂|看明白|看看这个|看一下这个|帮我看)/i;
+const BILI_ANALYZE_EXCLUDE = /(怎么下载|如何下载|能下载吗|下载不了|别下载|不用下载|不要下载|已经下过|下过了)/i;
+
+function biliPrivateKeyOf(event) {
+  return `p:${event.user_id}`;
+}
+
+/** 私聊 B站 意图三分类：download / analyze / none（先排除再正判） */
+function classifyPrivateBiliIntent(text) {
+  const t = String(text || '');
+  if (!t.trim()) return 'none';
+  if (BILI_ANALYZE_EXCLUDE.test(t)) return 'none';
+  // 排除"问方法/过去时/否定"：复用群聊那套判定器，命中即不动作
+  try {
+    const r = matchBiliIntent(t);
+    if (r && r.ok) return 'download';
+    if (r && ['negated', 'past', 'howto-or-fault'].includes(r.why)) return 'none';
+  } catch {}
+  if (BILI_INTENT_RE.neg.test(t) && !/(帮我|给我|发我)/.test(t)) return 'none';
+  if (BILI_INTENT_RE.past.test(t)) return 'none';
+  if (BILI_INTENT_RE.strong.test(t) || BILI_INTENT_RE.strongCtx.test(t)) return 'download';
+  // 分析意图放在下载之后：同条消息既说"下载"又说"分析"时以交付为准（下载）
+  if (BILI_ANALYZE_RE.test(t)) return 'analyze';
+  return 'none';
+}
+
+function rememberPrivateBili(event, url) {
+  const m = String(url || '').match(/(BV[0-9A-Za-z]{10}|av\d{6,})/);
+  privateBiliRef.set(biliPrivateKeyOf(event), {
+    url, bvid: m ? m[1] : '', ts: Date.now(), msgId: event.message_id,
+  });
+  const now = Date.now();
+  for (const [k, v] of privateBiliRef) if (now - v.ts > 30 * 60 * 1000) privateBiliRef.delete(k);
+}
+
+/** 取当前私聊要处理的视频：显式引用的卡片优先，其次 TTL 内唯一候选 */
+async function pickPrivateBiliRef(event) {
+  const cfg = biliConfig();
+  const segs = Array.isArray(event.message) ? event.message : [];
+  const replySeg = segs.find((x) => x && x.type === 'reply');
+  if (replySeg) {
+    const id = replySeg.data?.id ?? replySeg.data?.message_id;
+    if (id !== undefined) {
+      try {
+        const res = await onebot.callApi('get_msg', { message_id: id }, 6000);
+        const text = JSON.stringify(res.data?.message || '');
+        const hit = text.match(/https?:\/\/[^"'\\\s]+/);
+        if (hit) return { url: hit[0], title: '', fromQuoted: true };
+      } catch {}
+    }
+  }
+  const ref = privateBiliRef.get(biliPrivateKeyOf(event));
+  if (!ref) return null;
+  if (Date.now() - ref.ts > cfg.privateCacheTtlMs) {
+    privateBiliRef.delete(biliPrivateKeyOf(event));
+    return null;
+  }
+  return ref;
+}
+
+/** 从视频里按时间均匀抽帧（五家定稿：<2min 4 帧，2~15min 6 帧，>15min 8 帧；避开首尾 5%） */
+async function extractVideoFrames(file, durationSec, maxEdge) {
+  const dur = Number(durationSec) || 0;
+  if (dur <= 0) return [];
+  const n = dur < 120 ? 4 : dur <= 900 ? 6 : 8;
+  const start = dur * 0.05;
+  const end = dur * 0.95;
+  const step = (end - start) / n;
+  const outDir = path.join(path.dirname(file), 'frames');
+  await fsp.mkdir(outDir, { recursive: true }).catch(() => {});
+  const frames = [];
+  for (let i = 0; i < n; i++) {
+    const t = start + step * (i + 0.5);
+    const out = path.join(outDir, `f${i}.jpg`);
+    try {
+      await execFileAsync('ffmpeg', [
+        '-hide_banner', '-loglevel', 'error',
+        '-ss', String(Math.max(0, t).toFixed(2)), '-i', file,
+        '-frames:v', '1', '-vf', `scale='min(${maxEdge || 768},iw)':-2`, '-q:v', '4', '-y', out,
+      ], 25000);
+      if (existsSync(out) && statSync(out).size > 1024) frames.push({ file: out, at: t });
+    } catch (err) {
+      log('warn', `抽帧失败 t=${t.toFixed(1)}s: ${err.message}`);
+    }
+  }
+  return frames;
 }
 
 // ---------- B站卡片 × 下载意图（前后 60s 窗口）----------
@@ -1154,7 +1287,7 @@ async function downloadBilibiliVideo(rawUrl) {
   });
   const view = await viewRes.json().catch(() => ({}));
   if (view.code !== 0 || !view.data?.cid) throw new Error(`获取视频信息失败 code=${view.code} ${view.message || ''}`);
-  const { cid, title } = view.data;
+  const { cid, title, duration } = view.data;
 
   // 2) 单文件 MP4 流（fnval=0 返回 durl，无需合并音视频）
   const playRes = await fetch(`https://api.bilibili.com/x/player/playurl?${vidParam}&cid=${cid}&fnval=0&qn=${biliConfig().quality}`, {
@@ -1230,7 +1363,7 @@ async function downloadBilibiliVideo(rawUrl) {
     await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
     throw new Error(`视频压缩后仍超过 ${biliConfig().maxSizeMb}MB（${(stat.size / 1048576).toFixed(0)}MB）`);
   }
-  return { file: finalPath, title: title || '', bytes: stat.size, compressed, qualityName, dir };
+  return { file: finalPath, title: title || '', duration: Number(duration) || 0, bytes: stat.size, compressed, qualityName, dir };
 }
 
 const activeDownloads = new Map(); // 原始链接 -> Promise（去重并发）
@@ -1239,6 +1372,111 @@ function ensureDownload(url) {
   const p = downloadBilibiliVideo(url).finally(() => activeDownloads.delete(url));
   activeDownloads.set(url, p);
   return p;
+}
+
+/**
+ * 视频分析：抽帧 + 元数据 → 视觉模型作答（不发文件）。
+ * 提示词按五家共识：声明是离散采样、强制先列时间线再下结论、禁止脑补、信息不足要直说。
+ */
+async function analyzeBilibiliVideo(event, ref, question) {
+  const isGroup = event.message_type === 'group';
+  const userId = event.user_id;
+  const groupId = event.group_id;
+  const acfg = biliConfig().analyze;
+  const say = (t) => (isGroup ? onebot.sendGroupMsg(groupId, t) : onebot.sendPrivateMsg(userId, t));
+
+  say('🐋 收到，我去看这个视频（抽帧+基本信息），稍等…');
+  let result = null;
+  try {
+    result = await ensureDownload(ref.url);
+  } catch (err) {
+    log('error', `分析前下载失败 ${ref.url}:`, err.message);
+    say('🐋 视频没取到，没法看内容（' + err.message.slice(0, 60) + '）');
+    return;
+  }
+  try {
+    if (result.duration > acfg.maxDurationSec) {
+      say(`🐋 这个视频有 ${Math.round(result.duration / 60)} 分钟，太长了。整片看成本太高，你可以指定一段（比如「看 3 到 5 分钟」），我再看。`);
+      return;
+    }
+    if (result.bytes > acfg.maxBytes) {
+      say(`🐋 视频文件 ${Math.round(result.bytes / 1024 / 1024)}MB，超过分析上限，先不看了。`);
+      return;
+    }
+    const frames = await extractVideoFrames(result.file, result.duration, acfg.maxEdge);
+    if (!frames.length) {
+      say('🐋 视频拿到了，但没能抽出画面帧，这次看不了内容。');
+      return;
+    }
+    const times = frames.map((f) => `${Math.floor(f.at / 60)}:${String(Math.round(f.at % 60)).padStart(2, '0')}`).join('、');
+    const head = [
+      `【B站视频分析】标题：${result.title || '（未知）'}；时长：${Math.round(result.duration)} 秒。`,
+      `下面是按时间顺序抽出的 ${frames.length} 张关键帧，对应时间点：${times}。`,
+      '注意：这是离散采样，不是连续录像；也没有音频转写。',
+      '请先按时间点逐条描述画面里确实可见的内容（文字、人物、界面、场景），再回答我的问题。',
+      '禁止编造未出现在画面里的情节或对白；看不清或信息不足就直说。',
+      '',
+      `我的问题：${question || '这个视频讲的是什么？'}`,
+    ].join('\n');
+
+    const blocks = [{ type: 'text', text: head }];
+    for (const f of frames) {
+      try {
+        const buf = readFileSync(f.file);
+        blocks.push({ type: 'image', mimeType: 'image/jpeg', data: buf.toString('base64') });
+      } catch {}
+    }
+    // 清理临时帧
+    setTimeout(() => { fsp.rm(path.join(path.dirname(result.file), 'frames'), { recursive: true, force: true }).catch(() => {}); }, 60 * 1000);
+
+    const dsh = normalDsh;   // v4-pro 不支持视觉，必须走 flash
+    const ctxBase = sessionBaseId(event, false);
+    const sessionId = makeSessionId(event, false);
+    const reply = isGroup
+      ? { kind: 'group', targetId: groupId, skipVoice: false }
+      : { kind: 'private', targetId: userId, skipVoice: false };
+    await dsh.ensureStarted();
+    log('info', `B站视频分析入队：${result.title || ref.url}（${frames.length} 帧）`);
+    sessions.enqueue(sessionId, blocks, reply, dsh, false, ctxBase, event);
+  } catch (err) {
+    log('error', `视频分析失败 ${ref.url}:`, err.message);
+    say('🐋 视频分析没成功（' + err.message.slice(0, 80) + '），可以稍后再试。');
+  }
+}
+
+/** 私聊 B站 入口：返回 true 表示已处理（调用方直接 return），false 交回普通对话 */
+async function handlePrivateBili(event, text) {
+  const cfg = biliConfig();
+  if (event.message_type !== 'private') return false;
+  if (!cfg.enabled) return false;
+  // fail-closed：白名单为空时私聊一律不处理
+  const allow = cfg.privateAllowList || [];
+  if (!allow.includes(Number(event.user_id))) return false;
+
+  const raw = String(text || '');
+  const url = extractBilibiliUrl(event.message) || (raw.match(BILI_URL_RE) || [])[0] || '';
+  if (url) rememberPrivateBili(event, url);
+  const intent = classifyPrivateBiliIntent(raw);
+  if (intent === 'none') {
+    // 只说"分析一下"、链接在上一条：也要能命中
+    if (BILI_ANALYZE_RE.test(raw) && !BILI_ANALYZE_EXCLUDE.test(raw)) {
+      const ref = await pickPrivateBiliRef(event);
+      if (ref) { await analyzeBilibiliVideo(event, ref, raw); return true; }
+    }
+    return false;   // 裸链接只登记，不下载、不回复
+  }
+  const ref = url ? { url } : await pickPrivateBiliRef(event);
+  if (!ref) {
+    if (intent !== 'none') onebot.sendPrivateMsg(event.user_id, '🐋 没找到最近的 B站 视频，把链接或卡片再发一次？');
+    return true;
+  }
+  if (intent === 'download') {
+    const started = triggerBiliDownload(event, ref.url, 'private-ask');
+    if (!started) onebot.sendPrivateMsg(event.user_id, '🐋 这个视频刚处理过（或正在下载），稍等一会儿再说。');
+    return true;
+  }
+  await analyzeBilibiliVideo(event, ref, raw);
+  return true;
 }
 
 // 处理 B站链接/小程序卡片：下载并回发视频
@@ -2773,6 +3011,18 @@ function hideSensitiveReasoning(reasoning) {
 }
 
 // =====================================================================
+// ---------- 带外告警 ----------
+/** 调 notify.sh 发邮件（内部有 30 分钟同类冷却，不会刷屏）；失败静默，不阻塞主流程 */
+function sendAlert(subject, body) {
+  try {
+    execFile('bash', [path.join(__dirname, 'notify.sh'), subject, String(body || '')], { timeout: 30000 }, (err) => {
+      if (err) log('warn', `告警邮件调用失败: ${err.message}`);
+    });
+  } catch (err) {
+    log('warn', `告警邮件调用异常: ${err.message}`);
+  }
+}
+
 // ---------- 媒体失败话术 ----------
 // 把 HTTP 402/429/超时 这类技术错误翻译成用户能懂的一句话；
 // 技术原文仍然完整写进日志（排障要看真因），只是不再原样甩给群友。
@@ -3713,8 +3963,19 @@ async function handleMessage(event) {
   const ambient = isGroup ? ambientSnapshot(groupId) : [];
   if (isGroup) ambientRecord(event);
 
+  // 私聊 B站：按需下载 / 视频分析（五家评审定稿的语义：不说就不下）
+  // 挂在群聊逻辑之前；返回 true 表示已处理，直接结束本轮
+  if (!isGroup) {
+    try {
+      const handled = await handlePrivateBili(event, extractPlainText(event.message));
+      if (handled) return;
+    } catch (err) {
+      log('warn', '私聊 B站处理异常:', err.message);
+    }
+  }
+
   // B站链接/小程序卡片：直接下载发视频，不走 DSH 模型
-  // 生效范围由 bilibili.groupIds 限定（只在这些群响应）；bilibili.privateEnabled 控制私聊
+  // 生效范围由 bilibili.groupIds 限定（只在这些群响应）
   // 白名单群内默认无需 @（bilibili.requireAt=true 时才要求 @）
   if (biliConfig().enabled) {
     const biliUrl = extractBilibiliUrl(event.message);
