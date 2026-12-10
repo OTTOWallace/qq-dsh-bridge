@@ -115,6 +115,15 @@ restart_budget_ok() {
   return 0
 }
 
+# ---------- QQ 未登录时自动补拉 ----------
+# 快速登录成功率 85%，失败时 NapCat 会停在等扫码界面。这里只做"进程没起来就拉起来"，
+# 不做扫码（扫码只能人做）。配合 qr-push.sh，人不在也能尽快知道。
+NC_UNIT=$(systemctl list-units 'nc_*' --no-pager -o name 2>/dev/null | head -1 | cut -d. -f1)
+if [ -n "${NC_UNIT:-}" ] && ! systemctl is-active --quiet "$NC_UNIT"; then
+  logger -t qq-dsh-watchdog "$NC_UNIT 未运行，尝试启动（快速登录）"
+  systemctl start "$NC_UNIT" 2>/dev/null || true
+fi
+
 # ---------- 事件循环心跳 ----------
 [ -f "$HB" ] || exit 0
 last=$(cat "$HB" 2>/dev/null || echo 0)

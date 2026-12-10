@@ -157,6 +157,27 @@ Drop-in：`/etc/systemd/system/qq-dsh-bridge.service.d/memory.conf` → `DSH_SDK
 | `.bak` 备份 | 已 git 化，历史备份移出到 `/root/backup-before-cleanup-<date>/` | — |
 | 会话文件 | `sessions-cleanup.sh`：**默认 dry-run 只报告**，`--apply` 归档到 `/root/archive-sessions/<时间戳>/`，`--purge` 才真删；cron 每周一 09:00 出一份占用报告 | `/root/qq-dsh-bridge/sessions-cleanup.sh` + `/etc/cron.d/qq-sessions-report` |
 
+## 八之三之二、QQ 掉线的自动恢复（能做到哪一步）
+
+**能自动的部分**：NapCat 的快速登录（`-q <QQ>`）本身就是自动登录。实测 20 次尝试、3 次失败（**85% 成功率**），
+失败原因只有一类：`你的用户身份已失效，为保证账号安全，请你重新登录。` —— 腾讯判定 session 失效，
+技术上无法绕过（密码登录要过滑块验证，无界面环境做不了）。
+
+**自动化的补救**：
+
+| 环节 | 机制 |
+| --- | --- |
+| 进程挂了 | `watchdog.sh` 每 60s 检查 `nc_*` 服务，未运行就 `systemctl start`（触发快速登录） |
+| 掉线检测 | 桥接连续 10 分钟不可达 → 写 `.onebot-down` |
+| 邮件告警 | `.onebot-down` + 10 分钟 → `notify.sh` 发邮件 |
+| **二维码推送** | `qr-push.sh`（cron 每 3 分钟）：处于等扫码状态时，把**最新二维码 + 解码链接**发邮件；每张码只推一次，每小时上限 5 封 |
+
+**关键限制**：NapCat 每 **120 秒**自动换码。所以邮件里的码大概率在你打开时已过期——
+真正好用的是邮件里的**解码链接**（`https://txz.qq.com/p?k=...`），手机浏览器打开有机会直接确认登录。
+
+**减少失效概率**：登录后到手机 QQ 的「登录设备管理」把服务器这台标记为可信设备；
+不要在别处用同一账号登录；不要改密码。
+
 ## 八之四、带外告警
 
 QQ 掉线/冻结时机器人**自己发不出消息**，只能靠外部渠道通知。
