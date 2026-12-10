@@ -20,7 +20,7 @@ import { createWriteStream } from 'node:fs';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import crypto from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync, statSync } from 'node:fs';
 import fsp from 'node:fs/promises';
 import readline from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -1463,7 +1463,13 @@ async function handlePrivateBili(event, text) {
       const ref = await pickPrivateBiliRef(event);
       if (ref) { await analyzeBilibiliVideo(event, ref, raw); return true; }
     }
-    return false;   // 裸链接只登记，不下载、不回复
+    // 裸链接：只在白名单私聊里"登记完就走"，避免落入群聊逻辑打一条误导性的
+    // "不在响应群范围（私聊xxx），忽略"——那条日志会让人以为功能没生效。
+    if (url) {
+      log('info', `私聊 B站已登记候选（等你说「下载」或「分析」）: ${url}`);
+      return true;
+    }
+    return false;
   }
   const ref = url ? { url } : await pickPrivateBiliRef(event);
   if (!ref) {
