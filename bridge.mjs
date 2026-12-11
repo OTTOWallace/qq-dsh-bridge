@@ -710,11 +710,16 @@ function runFfmpegPipeInner(args, inputBuf, timeoutMs = 10000) {
       chunks.push(c);
     });
     // stderr 必须消费：ffmpeg 写得快时没人读会阻塞管道，进程卡住不退出
-    p.stderr.on('data', () => {});
+    let stderrTail = '';
+    p.stderr.on('data', (c) => { stderrTail = (stderrTail + c.toString()).slice(-400); });
     p.on('error', (err) => finish(reject, err));
     p.on('close', (code) => {
       if (done) return;
-      if (code !== 0 || !chunks.length) { finish(reject, new Error(`ffmpeg 退出码 ${code}`)); return; }
+      if (code !== 0 || !chunks.length) {
+        const tail = stderrTail.trim().slice(-200);
+        finish(reject, new Error(`ffmpeg 退出码 ${code}${tail ? '：' + tail : ''}`));
+        return;
+      }
       done = true; clearTimeout(timer);
       resolve(Buffer.concat(chunks));
     });
@@ -742,6 +747,8 @@ async function shrinkImageBuf(buf, mimeType) {
     '-f', 'image2pipe', '-vcodec', wantPng ? 'png' : 'mjpeg',
   ];
   if (!wantPng) args.push('-q:v', '4');
+  // ffmpeg 必须显式指定输出，写 stdout 用 pipe:1；缺这一项会直接 "At least one output file must be specified"（exit 1）
+  args.push('pipe:1');
   try {
     const out = await runFfmpegPipe(args, buf);
     if (!out || !out.length || out.length >= buf.length) return null;   // 没变小就不替换
