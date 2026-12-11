@@ -1699,6 +1699,45 @@ async function saveGeneratedImageData(b64, dir) {
 }
 
 // 文生图：POST /v1/images/generations，同步返回 base64 / url
+// 从提示词里解析画面比例 → 映射到老张 API 实测支持的尺寸。
+// 之前写死 cfg.size=1024x1024，用户写"9:16"也会出方图（2026-12-11 反馈）。
+const IMAGE_SIZE_BY_RATIO = [
+  { ratio: 16 / 9, size: '1280x720' },    // 16:9
+  { ratio: 3 / 2, size: '1536x1024' },    // 3:2
+  { ratio: 4 / 3, size: '1536x1024' },    // 4:3（近似）
+  { ratio: 1, size: '1024x1024' },        // 1:1
+  { ratio: 3 / 4, size: '1024x1536' },    // 3:4（近似）
+  { ratio: 2 / 3, size: '1024x1536' },    // 2:3
+  { ratio: 9 / 16, size: '720x1280' },    // 9:16
+];
+
+function resolveImageSize(prompt, fallback) {
+  const text = String(prompt || '');
+  let ratio = null;
+  let label = '';
+  const m = text.match(/(\d{1,2})\s*[:：]\s*(\d{1,2})/);
+  if (m) {
+    const w = Number(m[1]);
+    const h = Number(m[2]);
+    if (w > 0 && h > 0 && w <= 64 && h <= 64) {
+      ratio = w / h;
+      label = `${w}:${h}`;
+    }
+  }
+  if (ratio === null) {
+    if (/(竖图|竖屏|竖向|竖版|竖构图|手机壁纸|头像)/.test(text)) { ratio = 9 / 16; label = '竖'; }
+    else if (/(横图|横屏|横向|横版|横构图|宽屏|壁纸)/.test(text)) { ratio = 16 / 9; label = '横'; }
+  }
+  if (ratio === null) return { size: fallback, ratio: null, label: '' };
+  let best = null;
+  let bestDiff = Infinity;
+  for (const item of IMAGE_SIZE_BY_RATIO) {
+    const d = Math.abs(ratio - item.ratio);
+    if (d < bestDiff) { bestDiff = d; best = item.size; }
+  }
+  return { size: best || fallback, ratio, label };
+}
+
 async function generateImageText(prompt, cfg) {
   const url = `${cfg.baseURL}/v1/images/generations`;
   const res = await fetch(url, {
@@ -1707,7 +1746,8 @@ async function generateImageText(prompt, cfg) {
       'Content-Type': 'application/json',
       'Authorization': `Bearer ${IMAGE_API_KEY}`,
     },
-    body: JSON.stringify({ model: cfg.model, prompt, size: cfg.size, n: cfg.n }),
+    // 提示词里写了 9:16 / 16:9 之类就按它出图，没写才用配置默认值
+    body: JSON.stringify({ model: cfg.model, prompt, size: resolveImageSize(prompt, cfg.size).size, n: cfg.n }),
     signal: AbortSignal.timeout(cfg.timeoutMs),
   });
   const j = await res.json().catch(() => ({}));
@@ -1856,7 +1896,8 @@ async function loadPersonaRefForVideo() {
 async function generateImageEdit(prompt, images, cfg) {
   const url = `${cfg.baseURL}/v1/images/edits`;
   const fields = { model: cfg.model, prompt };
-  if (cfg.size) fields.size = cfg.size;
+  const resolved = resolveImageSize(prompt, cfg.size);
+  if (resolved.size) fields.size = resolved.size;
   if (cfg.n != null) fields.n = String(cfg.n);
   const field = images.length > 1 ? 'image[]' : 'image';
   const files = images.map((im) => ({ field, name: im.name, buf: im.buf, mime: im.mime }));
@@ -2356,6 +2397,11 @@ async function handleImageRequest(event, prompt) {
   if (!sel.uris.length && hasFreshContextImage(event) && !mentionsReferencedImage(prompt)) {
     log('info', `提示词未指代图片，忽略上下文里的图，按文生图处理: "${prompt.slice(0, 60)}"`);
   }
+
+  // 诊断：确认传给模型的提示词是完整的（日志里 slice(0,60) 只是显示截断，
+  // 但 12-11 用户反馈"提示词被截断"，需要能自证首尾都还在）
+  const sizeInfo = resolveImageSize(prompt, imageConfig().size);
+  log('info', `生图提示词 长度=${prompt.length} 画幅=${sizeInfo.label || '默认'}→${sizeInfo.size} 首=「${prompt.slice(0, 24)}」尾=「${prompt.slice(-24).replace(/\n/g, ' ')}」`);
 
   const withPersona = mentionsPersona(prompt);
   const refKind = sel.uris.length ? sel.source : 'none';
