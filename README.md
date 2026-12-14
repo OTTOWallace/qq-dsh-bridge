@@ -5,6 +5,8 @@
 > （互相评审、互相挑错，多轮会诊）；代码实现、回归测试与线上运维由主控 agent 执行；
 > 人类作者负责搭建环境、提出需求与最终验收。
 > 详细分工与"AI 协作开发"的如实说明见 [AUTHORS.md](AUTHORS.md)。
+>
+> **已在 DSH `0.2.2-rc.5` 与 `0.3.0-rc.1` 上实机验证**（对话 / 语音 / 生图 / 生视频 / B站 / 面板 / 回归全通过）。
 
 把 QQ 群和私聊接到 [DeepSeek Harness](https://github.com/deepseek-ai/dsh) agent 上，并附带语音、生图、生视频、B站搬运等能力。
 
@@ -65,7 +67,7 @@ QQ 客户端 ↔ NapCat（OneBot 11, ws://127.0.0.1:3001）
 | 组件 | 作用 | 来源 |
 | --- | --- | --- |
 | NapCat | QQ 协议端，提供 OneBot WebSocket | 第三方开源，自行安装 |
-| DeepSeek Harness | agent 运行时（`dsh` CLI） | `npm i -g @deepseek-ai/dsh` |
+| DeepSeek Harness | agent 运行时（`dsh` CLI） | `npm i -g @deepseek-ai/dsh`；**0.2.2-rc.5 / 0.3.0-rc.1 两版均实测可用** |
 | OneBot 11 | 桥接 ↔ NapCat 的协议 | 规范 |
 | ffmpeg | B站视频转封装/压缩 | 系统包 |
 

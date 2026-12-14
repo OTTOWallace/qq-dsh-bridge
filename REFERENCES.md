@@ -220,6 +220,34 @@ chmod 600 alert.conf
 
 **为什么有这条**：本项目真实踩过——`session.outbound` 三项代码加了却忘了上面板，靠人工核对才补上。现在新增配置字段必须走：写进三张表之一 → 跑 `panel-selftest`。
 
+## 八之六、DSH 版本兼容记录
+
+| DSH 版本 | 验证时间 | 结果 |
+| --- | --- | --- |
+| `0.2.2-rc.5`（latest） | 2026-12-07 ~ 12-13 | 长期运行 |
+| `0.3.0-rc.1`（next） | **2026-12-14** | **全部通过** |
+
+0.3.0 升级时重点验证的四个风险点及实测结果：
+
+| 风险 | 结果 |
+| --- | --- |
+| **SDK 协议**（`initialize`/`session/prompt` 等）是否变签名 | ✅ 未变，`flash DSH SDK 初始化成功` |
+| **cordis 4.1 → 4.2** 插件 API 是否破坏 | ✅ 未破坏，面板 97 字段正常，`/api/qq-panel/state` 200 |
+| **profile 配置格式**（`cordis.patch.yml` / `!!js`） | ✅ QQ 侧 profile 未被改写，`contextWindow: 131072` 等原样保留 |
+| **compaction 参数语义** | ✅ 压缩阈值配置仍生效，档位统计正常 |
+
+升级后实测通过的链路：文字对话、TTS 语音、`/deepdark`（v4-pro 思考链）、生图 API、
+面板读写、`selftest-all.sh` 五段。
+
+**注意**：0.3.0 目前是 `next` 通道的 RC，官方 `latest` 仍是 `0.2.2-rc.5`。
+本机已切到 0.3.0-rc.1 并在跑，如需回滚：
+
+```bash
+systemctl stop qq-dsh-bridge
+npm i -g @deepseek-ai/dsh@0.2.2-rc.5
+systemctl restart dsh-web && systemctl restart qq-dsh-bridge
+```
+
 ## 九、定时任务
 
 ```
@@ -235,6 +263,7 @@ chmod 600 alert.conf
 | 组件 | 版本 | 说明 |
 | --- | --- | --- |
 | Node | v24.22.3 | 用内置 WebSocket / fetch，无第三方运行时依赖 |
+| **DSH** | **0.3.0-rc.1**（原 0.2.2-rc.5） | 两版均实机验证通过；升级时 SDK 协议与 cordis 插件 API 均未破坏 |
 | NapCat Core | 4.18.41 | 比公开 latest（4.18.37）新 |
 | QQ（Linux NT） | 3.2.34-53644 | 与 NapCat 4.18.41 配套 |
 | DSH | 0.2.2-rc.5 | = npm latest |
