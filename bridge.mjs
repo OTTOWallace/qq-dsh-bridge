@@ -1598,7 +1598,12 @@ function sensitiveAllowed(event) {
  *  关键设计：不用两个独立布尔函数各自判定——那样"生成一张会动的图"会两边都真。
  *  单一路径：共用排除 → 视频正判 → 图片正判 → none。 */
 const MEDIA_I = /(图|图片|图像|照片|插画|头像|壁纸|海报|封面|缩略图|配图|表情包|logo|绘画|画作)/i;
-const MEDIA_V = /(视频|短片|宣传片|动画|动图|gif|mv|vlog|video|会动的)/i;
+const MEDIA_V = /(视频|短片|宣传片|动图|gif|mv|vlog|video|会动的)/i;
+// 「动画」不再一律算视频信号：后面跟风格/体裁词时（动画人设/动画风格/动画角色/动画版…）
+// 它是修饰语，用户要的可能是图片。其余情况（生成一段动画 / 做成动画 / 小动画）才是视频。
+// 2026-12-15 事故："生成一张deepseek大肥鱼动画人设的图片" 因为命中「动画」被判成视频。
+const ANIM_AS_VIDEO = /动画(?!人设|风格|画风|角色|人物|形象|立绘|造型|版|感|插画|头像|壁纸|海报|封面|图片|图)/;
+const ANIM_STYLE_RE = /动画(?:人设|风格|画风|角色|人物|形象|立绘|造型|版|感|插画|头像|壁纸|海报|封面|图片|图)/g;
 const MEDIA_VERB = /(生成|画|绘制|绘|创作|制作|做|出图|整|弄|搞|来一)/;
 const MEDIA_POLITE = /(帮我|给我|替我|请|麻烦|能不能|可不可以|可以)/;
 const MEDIA_META = /(功能|教程|用法|指令|命令|收费|多少钱|价格|额度|次数|排队|多久|多快|支持|入口|按钮|设置|参数|模型)/;
@@ -1617,7 +1622,9 @@ function classifyMediaIntent(text) {
   t = t.replace(/[\u300c\u300e\u201c"][^\u300d\u300f\u201d"]{1,80}[\u300d\u300f\u201d"]/g, ' 引文 ').replace(/\s+/g, ' ').trim();
   const polite = MEDIA_POLITE.test(t);
   const hasI0 = MEDIA_I.test(t);
-  const hasV0 = MEDIA_V.test(t);
+  // 先剥掉「动画+名词」的风格短语，再判视频信号；剩下的「动画」才算视频产物
+  const vSigText = t.replace(ANIM_STYLE_RE, ' ');
+  const hasV0 = MEDIA_V.test(vSigText) || ANIM_AS_VIDEO.test(vSigText);
 
   // 1) 斜杠强指令
   if (/^\/(画图|生图|draw|img)\b/.test(t)) return { kind: 'image', why: 'slash' };
@@ -1637,7 +1644,10 @@ function classifyMediaIntent(text) {
   if (/(是|由)[^。！？!?\n]{0,6}(ai|人工智能)?[^。！？!?\n]{0,4}(生成|画)的(吧|吗|？|\?)?\s*$/.test(t)) return { kind: 'none', why: 'statement' };
   if (/(千万别|别让|不让|不要让它|别让它)[^。！？!?\n]{0,8}(动|变成)/.test(t)) return { kind: 'none', why: 'neg-animate' };
   for (const clause of t.split(/[。！？!?；;\n]/)) {
-    if (MEDIA_NEG.test(clause) && /(生成|画|制作|做|出图|整|弄|搞|动起来)/.test(clause) && !/(而是|改成|换成|要)/.test(clause)) {
+    // 「不要」「不用」里本身带着「要」/「用」字：先把否定词抠掉再做"是要还是不要"的判断，
+    // 否则"不要生成动画视频"会被 /要/ 挡回去、判成 video（2026-12-15 用例发现）。
+    const clauseNoNeg = clause.replace(/不要/g, '').replace(/不用/g, '').replace(/不需要/g, '');
+    if (MEDIA_NEG.test(clause) && /(生成|画|制作|做|出图|整|弄|搞|动起来)/.test(clause) && !/(而是|改成|换成|要)/.test(clauseNoNeg)) {
       return { kind: 'none', why: 'negated' };
     }
   }
@@ -1663,6 +1673,27 @@ function classifyMediaIntent(text) {
   if (/(海报|封面|缩略图|配图|剧照)/.test(t) && /(做|生成|画|来|整)/.test(t)) {
     return { kind: 'image', why: 'cover-art' };
   }
+  // 6.5) 显式交付产物消歧：图与视频信号同时存在时，按用户明确要的「产物」判。
+  //      中文中心语后置（"动画人设的图片" → 产物是图片），按词距猜会稳定判错。
+  //      素材词（这张图/这个视频）先剔除，它们不是交付物。
+  const deliverable = (() => {
+    const clip = t.replace(/(?:这|那)(?:张|个|段|幅)?\s*(?:图|图片|照片|视频|插画)/g, ' ');
+    // 「动图 / gif / 会动的图」是动态产物 → 视频。必须在图片产物规则之前判：
+    // "动图" 里含 "图" 字，否则「帮我做个动图呗」会被 image 的产物正则抓走。
+    if (/(?:动图|gif|会动的图)/i.test(clip)) return 'video';
+    // "把 X 做成/转成 Y"：Y 才是产物
+    if (/(?:做成|转成|变成|输出|导出)[^。！？!?\n]{0,6}(?:动画|视频|短片|动图|gif)/.test(clip)) return 'video';
+    if (/(?:做成|转成|变成|输出|导出)[^。！？!?\n]{0,6}(?:图片|图|照片|插画|头像|海报|封面)/.test(clip)) return 'image';
+    // 显式视频产物（一段/一条/一部 + 视频类）
+    if (/(?:一段|一条|一部|一个|一段儿|段)[^。！？!?\n]{0,10}(?:视频|短片|宣传片|mv|vlog|动画(?!人设|风格|画风|角色|人物|形象|立绘|造型|版|感))/.test(clip)) return 'video';
+    // 显式图片产物（一张/一幅 + 图类，或句尾"的图片"）
+    if (/(?:一张|一幅|张|幅|个|份)[^。！？!?\n]{0,12}(?:图片|图|照片|插画|头像|壁纸|海报|封面|配图|表情包|logo)/.test(clip)) return 'image';
+    if (/的\s*(?:图片|图|照片|插画|头像|壁纸|海报|封面|配图|表情包|logo)\s*$/.test(clip)) return 'image';
+    return null;
+  })();
+  if (deliverable === 'image') return { kind: 'image', why: 'deliverable-image' };
+  if (deliverable === 'video') return { kind: 'video', why: 'deliverable-video' };
+
   // 7) 再/重新生成一张（无视频痕迹 → 图）
   if (/(再|重新)(帮我|给我)?(生成|画|做|来)/.test(t) && !hasV0) return { kind: 'image', why: 'regen-image' };
 

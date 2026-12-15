@@ -63,5 +63,47 @@ for (const s of vidPos) ok(t.isVideoGenerationIntent(s), s)
 console.log('== 视频：不该触发 ==')
 for (const s of vidNeg) ok(!t.isVideoGenerationIntent(s), s)
 
+// ---- 语音朗读前清洗：网址/邮箱/IP/哈希 不能被念出来 ----
+const speechCases = [
+  ['看这个 https://b23.tv/abc123', 'https 链接'],
+  ['链接在 b23.tv/abc123 自己看', '无协议短链'],
+  ['访问 www.example.com 就行', 'www 域名'],
+  ['文件 file:///root/x/abc.mp4 发你了', 'file 协议'],
+  ['地址 192.168.1.1:8080', 'IP 带端口'],
+  ['发到 someone@qq.com', '邮箱'],
+  ['写的是 98e2b6c731f08a6f7c81cae19461a267857f78561f55b823ff6ea021bb574f27', '长哈希'],
+  ['点 [这里](https://example.com/x) 看', 'Markdown 链接'],
+]
+const dirty = /https?:|b23\.tv|www\.|file:|\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}|@qq\.com|[0-9a-f]{16,}|\]\(/i
+for (const [raw, label] of speechCases) {
+  const spoken = t.sanitizeForSpeech(raw)
+  ok(!dirty.test(spoken), `语音不念${label}：「${raw.slice(0, 24)}」→ 「${spoken}」`)
+}
+const clean = '这句话没有链接，应该完整保留'
+ok(t.sanitizeForSpeech(clean) === clean, '正常文本完整保留')
+
+// ---- 「动画」歧义：动画人设的图片 ≠ 视频（2026-12-15 用户实测事故）----
+// 五家评审定稿：动画+名词是风格修饰语（不算视频信号）；图/视频双命中时按「显式产物」判。
+const animCases = [
+  ['生成一张deepseek大肥鱼动画人设的图片', 'image'],
+  ['生成一段动画视频', 'video'],
+  ['把这张图做成动画', 'video'],
+  ['给这个视频做个封面', 'image'],
+  ['画一个动画风格的角色', 'image'],
+  ['帮我生成一段动画', 'video'],
+  ['把照片做成GIF', 'video'],
+  ['用这张图生成一段短片', 'video'],
+  ['不要生成动画视频', 'none'],
+  ['怎么把图片做成动画', 'none'],
+  ['这种动画人设的图片怎么生成', 'none'],
+  ['刚才生成了一张动画人设的图片', 'none'],
+  ['帮我做张二次元动画画风的壁纸', 'image'],
+  ['帮我生成一个5秒的小动画', 'video'],
+]
+for (const [text, want] of animCases) {
+  const got = t.classifyMediaIntent(text)
+  ok(got.kind === want, `动画歧义：「${text}」→ ${got.kind}（want ${want}, why=${got.why}）`)
+}
+
 console.log(failed === 0 ? '\n全部通过（生图/视频意图）' : `\n失败 ${failed} 项`)
 process.exitCode = failed === 0 ? 0 : 1
