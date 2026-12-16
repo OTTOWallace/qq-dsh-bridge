@@ -21,7 +21,7 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { existsSync, readFileSync, writeFileSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync, statSync, mkdirSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, appendFileSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync, statSync, mkdirSync } from 'node:fs';
 import fsp from 'node:fs/promises';
 import readline from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -1036,6 +1036,65 @@ function resolvePromptRef(event, rawText) {
   const long = other ? other.text : getRecentLongText(event);
   if (!long) return null;
   return { prompt: `${text}\n\n${long}`, chars: long.length, who: other ? other.who : '', fromOther: !!other };
+}
+
+// ---------- 影子路由（Shadow Mode）：规则照常生效，旁路叫一次 flash 判意图并记账 ----------
+// GPT-6.3 / Gemini 评审的迁移路径：先影子运行，只记录模型与规则的分歧，不执行、不改行为。
+const SHADOW_FILE = path.join(__dirname, 'shadow-router.jsonl');
+const SHADOW_SYSTEM = `你是 QQ 聊天机器人的意图分类器。读用户这句话，判断机器人该做什么，只输出一个 JSON 对象。
+输出格式：{"action":"image"|"video"|"chat"|"none","confidence":0到1,"reason":"简短中文"}
+- image：用户要生成/修改一张图片（画图、头像、壁纸、改画风、把某张图转换…）
+- video：用户要生成一段视频（含把图做成视频、动画）
+- chat：普通聊天、提问、总结、评价、查消息/相册等（机器人需要回话但不是生图生视频）
+- none：不需要机器人做任何事（否定、过去时、引用别人的话、玩笑、纯方法询问"怎么画"）
+注意："不要/别/不用/刚才那张/怎么生成" 这类不是生成请求。`;
+
+function ruleRouteOf(text) {
+  if (isVideoGenerationIntent(text)) return 'video';
+  if (isImageGenerationIntent(text)) return 'image';
+  return 'chat';
+}
+
+async function shadowClassify(text) {
+  const res = await fetch('https://api.deepseek.com/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${API_KEY}` },
+    body: JSON.stringify({
+      model: 'deepseek-flash',
+      messages: [
+        { role: 'system', content: SHADOW_SYSTEM },
+        { role: 'user', content: String(text).slice(0, 2000) },
+      ],
+      response_format: { type: 'json_object' },
+      temperature: 0,
+      max_tokens: 200,
+    }),
+    signal: AbortSignal.timeout(20000),
+  });
+  const j = await res.json().catch(() => ({}));
+  const raw = j?.choices?.[0]?.message?.content || '';
+  const m = /{[\s\S]*}/.exec(raw);
+  if (!m) throw new Error('shadow 返回非 JSON: ' + raw.slice(0, 80));
+  const o = JSON.parse(m[0]);
+  return {
+    action: String(o.action || ''),
+    confidence: Number(o.confidence) || 0,
+    reason: String(o.reason || '').slice(0, 120),
+  };
+}
+
+async function shadowRouter(text, meta = {}) {
+  if (config.shadowRouter?.enabled === false) return;
+  try {
+    const rule = ruleRouteOf(text);
+    const llm = await shadowClassify(text);
+    const agree = llm.action === rule;
+    const rec = { ts: new Date().toISOString(), ...meta, rule, llm, agree, text: String(text).slice(0, 300) };
+    appendFileSync(SHADOW_FILE, JSON.stringify(rec) + '\n');
+    if (!agree) log('info', `[shadow] 分歧 rule=${rule} llm=${llm.action}(${llm.confidence}) "${String(text).slice(0, 60)}"`);
+  } catch (err) {
+    log('warn', '[shadow] 判定失败:', err.message);
+  }
 }
 
 // ---------- MCP 工具桥：本地 HTTP，把 QQ 能力暴露成 DSH 的 MCP 工具 ----------
@@ -4600,6 +4659,9 @@ async function handleMessage(event) {
   const rawText = extractPlainText(event.message);
   const hasImage = messageHasImage(event.message);
   if (!rawText && !hasImage) return;
+
+  // 影子模式：旁路 LLM 判定（不阻塞主流程、不改行为；只记账用于和规则对比）
+  if (rawText) void shadowRouter(rawText, { chat: isGroup ? `g${groupId}` : `p${userId}` });
 
   // 记下这条（若够长）作为"上文提示词"，供稍后的"按提示词生成…"取用
   rememberLongText(event, rawText);
