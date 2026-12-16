@@ -1071,8 +1071,12 @@ function startToolServer() {
         const prompt = String(body.prompt || '').trim();
         if (!prompt) return send(400, { error: 'prompt required' });
         if (!sensitiveAllowed(event)) return send(403, { error: '此功能仅对主人开放' });
-        handleImageRequest(event, prompt).catch((err) => log('error', 'MCP 生图异常:', err.message));
-        return send(200, { ok: true, note: '生图请求已提交，图片会发到当前 QQ 对话（约 1-2 分钟）' });
+        const reference = String(body.reference || '').trim();
+        handleImageRequest(event, prompt, reference ? { referenceUrl: reference } : {})
+          .catch((err) => log('error', 'MCP 生图异常:', err.message));
+        return send(200, { ok: true, note: reference
+          ? '图生图请求已提交（带参考图），图片会发到当前 QQ 对话'
+          : '生图请求已提交，图片会发到当前 QQ 对话（约 1-2 分钟）' });
       }
       if (req.url === '/tool/video') {
         const prompt = String(body.prompt || '').trim();
@@ -1080,6 +1084,33 @@ function startToolServer() {
         const isAdmin = (config.privateAdmin?.userIds || []).includes(event.user_id);
         handleVideoRequest(event, prompt, isAdmin, prompt).catch((err) => log('error', 'MCP 视频异常:', err.message));
         return send(200, { ok: true, note: '视频生成请求已提交（3-8 分钟），完成后发到当前 QQ 对话' });
+      }
+      if (req.url === '/tool/album_list') {
+        if (event.message_type !== 'group') return send(400, { error: '群相册只在群聊里可用' });
+        const groupIdStr = String(event.group_id ?? '');
+        const r = await onebot.callApi('get_qun_album_list', { group_id: groupIdStr }, 15000);
+        const raw = r?.data?.album_list || [];
+        const albums = raw.map((a) => ({
+          album_id: a.album_id,
+          name: a.name || a.album_name || '',
+          count: Number(a.upload_number ?? a.photo_count) || 0,
+        }));
+        return send(200, { ok: true, albums });
+      }
+      if (req.url === '/tool/album_media') {
+        if (event.message_type !== 'group') return send(400, { error: '群相册只在群聊里可用' });
+        const groupIdStr = String(event.group_id ?? '');
+        const albumId = String(body.album_id || '');
+        if (!albumId) return send(400, { error: 'album_id required' });
+        const r = await onebot.callApi('get_group_album_media_list', { group_id: groupIdStr, album_id: albumId }, 15000);
+        const raw = r?.data?.media_list || [];
+        const items = raw.map((m) => {
+          const cands = (m.image?.photo_url || []).filter((x) => x?.url?.url);
+          let best = '', bestSpec = -1;
+          for (const c of cands) { const sp = Number(c.spec) || 0; if (sp > bestSpec) { bestSpec = sp; best = c.url.url; } }
+          return { url: best, desc: String(m.desc || '').slice(0, 300), uploader: String(m.uploader || '') };
+        }).filter((x) => x.url);
+        return send(200, { ok: true, total: Number(r?.data?.total_count) || items.length, items });
       }
       if (req.url === '/tool/messages') {
         const limit = Math.max(1, Math.min(30, Number(body.limit) || 10));
@@ -2555,7 +2586,7 @@ async function selectReferenceImages(event, prompt, opts = {}) {
 // 文生图并发控制：超过上限直接拒绝，避免成本失控
 let imageBusy = 0;
 const lastImageAt = new Map(); // userId -> 上次成功/提交时间戳（冷却）
-async function handleImageRequest(event, prompt) {
+async function handleImageRequest(event, prompt, opts = {}) {
   if (!sensitiveAllowed(event)) {
     log('info', `生图被 owner 策略拦下（privateAllow.sensitiveRequireOwner=true）: 用户 ${event.user_id}`);
     if (event.message_type === 'group') onebot.sendGroupMsg(event.group_id, '🎨 私聊里这个功能只对主人开放～');
@@ -2593,7 +2624,20 @@ async function handleImageRequest(event, prompt) {
   // 参考图来源：① 本条消息自带图；② 提示词指代图片 + 该发送者在本会话 TTL 内发过图。
   // 纯提示词（"画一张戴帽子的橘猫"）一律文生图，绝不因为上下文里有图就当成图生图。
   // 多图规则：「第2张/图3」按点名取；「这几张/两张/都参考」取最近多张；否则取最近一张。
-  const sel = await selectReferenceImages(event, prompt);
+  // MCP 工具路径：模型从群相册拿到的参考图 URL（显式给了就直接用，不走"指代解析"）
+  let sel;
+  if (opts.referenceUrl) {
+    const buf = await downloadImage(opts.referenceUrl);
+    if (!buf) {
+      const fail = '🎨 参考图下载失败，换一张或重新上传试试～';
+      if (isGroup) onebot.sendGroupMsg(groupId, fail); else onebot.sendPrivateMsg(userId, fail);
+      return;
+    }
+    const mime = detectImageMime(buf) || 'image/jpeg';
+    sel = { uris: [`data:${mime};base64,${buf.toString('base64')}`], source: 'album', problem: null };
+  } else {
+    sel = await selectReferenceImages(event, prompt);
+  }
   if (sel.problem === 'missing') {
     const tip = '🎨 没找到你要参考的图。把图发我（同一会话里刚发过也行），我就照着改；'
       + '只是想直接画的话，把画面描述清楚发我即可～';
@@ -4461,7 +4505,10 @@ async function handleMessage(event) {
   const imgCfg = imageConfig();
   // 提到"视频"但没有明确要图片时，不走生图（例如"看这个视频""不要生成视频"）
   const mentionsVideo = /视频|短片/.test(rawText) && !/图|画|照片|头像|壁纸|海报|表情包/.test(rawText);
-  const wantTextGen = !mentionsVideo && isImageGenerationIntent(rawText);
+  // 复杂来源/引用类生图请求不进规则（规则只拿到一句 prompt，取不了群相册/别人的图）：
+  // 交给 flash agent，由它调 group_album_list → group_album_media → generate_image(reference)。
+  const complexImageRef = /群相册|相册|随机|某人|那个人|上面那张|刚才那张|上次那张|根据.{0,8}(提示词|脚本|分镜)/;
+  const wantTextGen = !mentionsVideo && isImageGenerationIntent(rawText) && !complexImageRef.test(rawText);
   // 图生图：带图且文本表达"仿照/参照/照着/根据…生成/画/改"（参考图即消息里的图片）
   const wantI2I = !mentionsVideo && hasImage && /(仿照|参照|照着|参考|模仿|根据|按)/.test(rawText) && /(生成|画|绘制|重画|改|做|换)/.test(rawText);
   const naturalOk = imgCfg.enabled && (wantTextGen || wantI2I) && (
