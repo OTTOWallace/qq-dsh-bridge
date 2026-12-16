@@ -1,4 +1,4 @@
-# 运行时与隐私数据（绝不入库）
+# 运行时数据（含 QQ 号 / 群号 / 凭据，绝不入库）
 config.json
 config.json.bak-*
 alert.conf
@@ -22,6 +22,8 @@ persona/
 *.mp3
 *.mp4
 *.log
-
 node_modules/
 .DS_Store
+
+# 影子路由日志（含聊天原文与 QQ 号，绝不入库）
+shadow-router*.jsonl
