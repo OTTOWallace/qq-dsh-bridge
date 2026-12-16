@@ -21,7 +21,7 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { existsSync, readFileSync, writeFileSync, appendFileSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync, statSync, mkdirSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, appendFileSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync, statSync, mkdirSync, readdirSync } from 'node:fs';
 import fsp from 'node:fs/promises';
 import readline from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -1038,22 +1038,54 @@ function resolvePromptRef(event, rawText) {
   return { prompt: `${text}\n\n${long}`, chars: long.length, who: other ? other.who : '', fromOther: !!other };
 }
 
-// ---------- 影子路由（Shadow Mode）：规则照常生效，旁路叫一次 flash 判意图并记账 ----------
-// GPT-6.3 / Gemini 评审的迁移路径：先影子运行，只记录模型与规则的分歧，不执行、不改行为。
-const SHADOW_FILE = path.join(__dirname, 'shadow-router.jsonl');
+// ---------- 影子路由（Shadow Mode v2）：规则照常生效，旁路叫一次 flash 判意图并记账 ----------
+// 四家评审（GPT-6.3 / Gemini / Claude / Qwen4-Max）后的修订：
+//   · 统一三分类 image / video / no_media（chat 和 none 归一，避免伪分歧）
+//   · 指标以「有效样本 = 至少一方判媒体」为准，另报混淆矩阵
+//   · 记录加字段（msg_id / has_image / has_reply / is_admin / 延迟 / 版本）
+//   · 超时 5 秒 + 并发上限 3；按天分文件、保留 14 天
+const SHADOW_VERSION = 'shadow-v2';
+const SHADOW_RETENTION_DAYS = 14;
+const SHADOW_MAX_INFLIGHT = 3;
 const SHADOW_SYSTEM = `你是 QQ 聊天机器人的意图分类器。读用户这句话，判断机器人该做什么，只输出一个 JSON 对象。
 输出格式：{"action":"image"|"video"|"chat"|"none","confidence":0到1,"reason":"简短中文"}
 - image：用户要生成/修改一张图片（画图、头像、壁纸、改画风、把某张图转换…）
 - video：用户要生成一段视频（含把图做成视频、动画）
-- chat：普通聊天、提问、总结、评价、查消息/相册等（机器人需要回话但不是生图生视频）
-- none：不需要机器人做任何事（否定、过去时、引用别人的话、玩笑、纯方法询问"怎么画"）
-注意："不要/别/不用/刚才那张/怎么生成" 这类不是生成请求。`;
+- chat：普通聊天、提问、**方法询问**（如"怎么画水彩"）、总结、评价、查消息/相册等——需要机器人回话
+- none：不需要机器人做任何事（明确否定"不要生成"、过去时陈述"刚才那张不错"、引用别人的话、玩笑）
+注意："不要/别/不用" 这类否定 → none；"怎么生成" 是问方法 → chat，不是 none。`;
 
 function ruleRouteOf(text) {
   if (isVideoGenerationIntent(text)) return 'video';
   if (isImageGenerationIntent(text)) return 'image';
   return 'chat';
 }
+
+// 三分类归一：chat / none 都归 no_media（一致性对照用）
+function normAction(a) {
+  const x = String(a || '').toLowerCase();
+  if (x === 'image' || x === 'video') return x;
+  return 'no_media';
+}
+
+function shadowFilePath(now = Date.now()) {
+  const d = new Date(now);
+  const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+  return path.join(__dirname, `shadow-router-${ymd}.jsonl`);
+}
+
+function pruneShadowFiles() {
+  try {
+    const cutoff = Date.now() - SHADOW_RETENTION_DAYS * 24 * 3600 * 1000;
+    for (const f of readdirSync(__dirname)) {
+      if (!/^shadow-router-\d{8}\.jsonl$/.test(f)) continue;
+      const p = path.join(__dirname, f);
+      try { if (statSync(p).mtimeMs < cutoff) unlinkSync(p); } catch {}
+    }
+  } catch {}
+}
+
+let shadowInflight = 0;
 
 async function shadowClassify(text) {
   const res = await fetch('https://api.deepseek.com/chat/completions', {
@@ -1069,7 +1101,7 @@ async function shadowClassify(text) {
       temperature: 0,
       max_tokens: 200,
     }),
-    signal: AbortSignal.timeout(20000),
+    signal: AbortSignal.timeout(5000),
   });
   const j = await res.json().catch(() => ({}));
   const raw = j?.choices?.[0]?.message?.content || '';
@@ -1085,15 +1117,45 @@ async function shadowClassify(text) {
 
 async function shadowRouter(text, meta = {}) {
   if (config.shadowRouter?.enabled === false) return;
+  if (shadowInflight >= SHADOW_MAX_INFLIGHT) return;   // 并发上限：不拖垮主链路
+  shadowInflight++;
+  const t0 = Date.now();
   try {
-    const rule = ruleRouteOf(text);
-    const llm = await shadowClassify(text);
-    const agree = llm.action === rule;
-    const rec = { ts: new Date().toISOString(), ...meta, rule, llm, agree, text: String(text).slice(0, 300) };
-    appendFileSync(SHADOW_FILE, JSON.stringify(rec) + '\n');
-    if (!agree) log('info', `[shadow] 分歧 rule=${rule} llm=${llm.action}(${llm.confidence}) "${String(text).slice(0, 60)}"`);
+    const ruleRaw = ruleRouteOf(text);
+    const rule = normAction(ruleRaw === 'chat' ? 'no_media' : ruleRaw);
+    const llmRaw = await shadowClassify(text);
+    const llm = normAction(llmRaw.action);
+    const agree = llm === rule;
+    const rec = {
+      ts: new Date().toISOString(), v: 2,
+      msg_id: meta.msgId ?? null,
+      chat: meta.chat || null,
+      is_group: meta.isGroup ?? null,
+      is_admin: meta.isAdmin ?? null,
+      has_image: meta.hasImage ?? null,
+      has_reply: meta.hasReply ?? null,
+      rule, rule_raw: ruleRaw,
+      llm, llm_raw: llmRaw.action, confidence: llmRaw.confidence, reason: llmRaw.reason,
+      agree,
+      latency_ms: Date.now() - t0,
+      parse_ok: true,
+      model: 'deepseek-flash', prompt_v: SHADOW_VERSION,
+      text: String(text).slice(0, 300),
+    };
+    appendFileSync(shadowFilePath(), JSON.stringify(rec) + '\n', { mode: 0o600 });
+    if (!agree) log('info', `[shadow] 分歧 rule=${rule} llm=${llm}(${llmRaw.action},${llmRaw.confidence}) "${String(text).slice(0, 60)}"`);
+    pruneShadowFiles();
   } catch (err) {
+    try {
+      appendFileSync(shadowFilePath(), JSON.stringify({
+        ts: new Date().toISOString(), v: 2, msg_id: meta.msgId ?? null, chat: meta.chat || null,
+        parse_ok: false, error: String(err.message || '').slice(0, 120), latency_ms: Date.now() - t0,
+        model: 'deepseek-flash', prompt_v: SHADOW_VERSION, text: String(text).slice(0, 300),
+      }) + '\n', { mode: 0o600 });
+    } catch {}
     log('warn', '[shadow] 判定失败:', err.message);
+  } finally {
+    shadowInflight--;
   }
 }
 
@@ -4661,7 +4723,16 @@ async function handleMessage(event) {
   if (!rawText && !hasImage) return;
 
   // 影子模式：旁路 LLM 判定（不阻塞主流程、不改行为；只记账用于和规则对比）
-  if (rawText) void shadowRouter(rawText, { chat: isGroup ? `g${groupId}` : `p${userId}` });
+  if (rawText) {
+    void shadowRouter(rawText, {
+      chat: isGroup ? `g${groupId}` : `p${userId}`,
+      isGroup,
+      isAdmin: (config.privateAdmin?.userIds || []).includes(userId),
+      hasImage: hasImage === true,
+      hasReply: Array.isArray(event.message) && event.message.some((x) => x && x.type === 'reply'),
+      msgId: event.message_id ?? null,
+    });
+  }
 
   // 记下这条（若够长）作为"上文提示词"，供稍后的"按提示词生成…"取用
   rememberLongText(event, rawText);
