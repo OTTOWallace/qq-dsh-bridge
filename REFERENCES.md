@@ -335,3 +335,13 @@ node -e 'const c=require("/root/qq-dsh-bridge/config.json");console.log(c.whitel
 # 凭据是否存在（不打印值）
 grep -o '^[A-Z_]*' /root/.dsh/.credentials.yaml | sort -u
 ```
+
+## 八之七、MCP 工具与影子路由（2026-12-17）
+
+- MCP server：`/opt/qq-bridge-mcp/qq-bridge-mcp.mjs`（qqagent 可读；`/root` 是 700 读不到），
+  副本 `mcp-bridge-server.mjs`；profile `- insert:` 条目 `mcp-qq-tools`，`serverName: qq`。
+- 桥接侧 HTTP 工具服务：`127.0.0.1:3082`，token `/opt/qq-bridge-mcp/token`（644）；
+  端点 `/tool/image|video|context|album_list|album_media|messages`。
+- 影子路由：`shadow-router-YYYYMMDD.jsonl`（600，14 天轮转，已 gitignore）；
+  统计 `node shadow-stats.mjs`；开关 `config.shadowRouter.enabled=false`。
+- 详细说明：[SHADOW-ROUTE.md](SHADOW-ROUTE.md)。

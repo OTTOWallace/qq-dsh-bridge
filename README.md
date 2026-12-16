@@ -128,6 +128,16 @@ Web 配置面板是独立插件 [dsh-qq-panel](https://github.com/OTTOWallace/ds
 
 **心跳与连接解耦**：`.heartbeat` 由常驻定时器写，与 OneBot ws 状态无关。否则 QQ 掉线时心跳停更，外部 watchdog 会判定"进程卡死"并周期性误杀。
 
+## 七之五、MCP 工具与影子路由（2026-12 新增）
+
+- flash agent 现在可以直接调 6 个 `mcp__qq__*` 工具：`current_context`（当前消息/引用/最近图片）、
+  `generate_image`（含比例与参考图数组）、`generate_video`（秒数/比例/参考图/人设）、
+  `group_album_list` / `group_album_media`（群相册，`random:true` 由桥接随机抽图）、`recent_messages`。
+- 复杂来源的请求（群相册/相册/随机/某人/上面那张/按提示词…）不再走生图正则，交给 agent 用工具完成。
+- **影子模式（shadow-v2）**：规则照常生效，旁路调一次 flash 判断意图并记账，只记录不执行。
+  指标与口径见 [SHADOW-ROUTE.md](SHADOW-ROUTE.md)；统计命令 `node shadow-stats.mjs`。
+- 影子日志 `shadow-router-*.jsonl` 含聊天原文与 QQ 号，**已 .gitignore，绝不入库**。
+
 ## 八、测试
 
 ```bash
