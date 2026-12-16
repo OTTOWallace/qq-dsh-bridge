@@ -2811,9 +2811,28 @@ async function handleVideoRequest(event, text, isAdminUser) {
 
   // 参数：比例 / 秒数（Wan 3.0：duration 2–30 秒整数；resolution 480P/720P/1080P）
   const aspect = /竖屏|竖版|竖向|9[:：]16|手机屏/.test(text) ? '9:16' : (/横屏|横版|16[:：]9/.test(text) ? '16:9' : cfg.aspectRatio);
+
+  // 超长时长：Wan 上限 30 秒（API 报 "duration must be -1 or in [2,30]"）。
+  // 只解析「用户本条请求」这一段（拼接的上文提示词里可能写着"总时长 180 秒"，
+  // 那是分镜清单，不代表这次要生成 180 秒）。
+  const reqPart = String(text || '').split('\n\n')[0] || '';
+  let requestedSec = null;
+  {
+    const mSec = /(\d+(?:\.\d+)?)\s*(?:秒|s\b)/i.exec(reqPart);
+    const mMin = /(\d+(?:\.\d+)?)\s*(?:分钟|min\b)/i.exec(reqPart);
+    if (mSec) requestedSec = Math.round(Number(mSec[1]));
+    else if (mMin) requestedSec = Math.round(Number(mMin[1]) * 60);
+  }
+  if (requestedSec !== null && requestedSec > 30) {
+    reply(`🎬 视频最长只能生成 30 秒，你要的 ${requestedSec} 秒超出上限了。\n` +
+      '要更长时间的话得自己分镜：把长视频拆成每段 ≤30 秒的镜头，一段一段地让我生成。这次先不做了。');
+    log('info', `视频请求超长被拒：要求 ${requestedSec}s > 30s（${text.slice(0, 60)}）`);
+    lastVideoAt.delete(userId);   // 超长被拒不算冷却（外层 finally 会负责 videoBusy--）
+    return;
+  }
+
   let seconds = Number(cfg.seconds) || 10;
-  const sm = /(\d{1,2})\s*(?:秒|s\b)/i.exec(text);
-  if (sm) seconds = parseInt(sm[1], 10);
+  if (requestedSec !== null) seconds = requestedSec;
   seconds = Math.min(30, Math.max(2, Math.round(seconds)));
 
   const withPersona = mentionsPersona(text);
