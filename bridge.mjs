@@ -1046,7 +1046,10 @@ let lastToolEvent = null;   // 最近一次进入 agent 的消息（MCP 工具�
 function startToolServer() {
   const port = Number(config.mcpTools?.port) || 3082;
   const tokenPath = '/opt/qq-bridge-mcp/token';
-  const token = crypto.randomBytes(24).toString('hex');
+  // token 复用已有文件：不放每次重启都换，否则先启动的 MCP server 会拿着旧 token（unauthorized）
+  let token = '';
+  try { token = readFileSync(tokenPath, 'utf8').trim(); } catch {}
+  if (!token) token = crypto.randomBytes(24).toString('hex');
   try {
     mkdirSync('/opt/qq-bridge-mcp', { recursive: true });
     writeFileSync(tokenPath, token, { mode: 0o644 });
@@ -1102,15 +1105,32 @@ function startToolServer() {
         const groupIdStr = String(event.group_id ?? '');
         const albumId = String(body.album_id || '');
         if (!albumId) return send(400, { error: 'album_id required' });
-        const r = await onebot.callApi('get_group_album_media_list', { group_id: groupIdStr, album_id: albumId }, 15000);
-        const raw = r?.data?.media_list || [];
-        const items = raw.map((m) => {
+        const mapItem = (m) => {
           const cands = (m.image?.photo_url || []).filter((x) => x?.url?.url);
           let best = '', bestSpec = -1;
           for (const c of cands) { const sp = Number(c.spec) || 0; if (sp > bestSpec) { bestSpec = sp; best = c.url.url; } }
           return { url: best, desc: String(m.desc || '').slice(0, 300), uploader: String(m.uploader || '') };
-        }).filter((x) => x.url);
-        return send(200, { ok: true, total: Number(r?.data?.total_count) || items.length, items });
+        };
+        const random = body.random === true;
+        // random=true：由桥接分页拉全相册再随机抽一张（避免让模型自己看 213 张缩略图）
+        const maxPages = random ? 10 : 1;
+        let attach = '', raw = [], total = 0;
+        for (let p = 0; p < maxPages; p++) {
+          const r = await onebot.callApi('get_group_album_media_list',
+            { group_id: groupIdStr, album_id: albumId, ...(attach ? { attach_info: attach } : {}) }, 15000);
+          const d = r?.data || {};
+          raw.push(...(d.media_list || []));
+          total = Number(d.total_count) || total;
+          attach = d.next_attach_info || '';
+          if (!d.next_has_more || !attach) break;
+        }
+        const items = raw.map(mapItem).filter((x) => x.url);
+        if (!items.length) return send(200, { ok: true, total: total || 0, items: [] });
+        if (random) {
+          const pick = items[Math.floor(Math.random() * items.length)];
+          return send(200, { ok: true, total: total || items.length, random: true, item: pick });
+        }
+        return send(200, { ok: true, total: total || items.length, items });
       }
       if (req.url === '/tool/messages') {
         const limit = Math.max(1, Math.min(30, Number(body.limit) || 10));
