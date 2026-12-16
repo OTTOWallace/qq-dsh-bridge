@@ -924,7 +924,7 @@ function biliScopeAllowed(event) {
 // 用户常常先发一大段分镜/提示词，再 @ 一句"按照提示词生成视频"。
 // 生成路径只读本条消息，所以要在这一条里把上文那段取回来（同发送者，TTL 30 分钟）。
 // 只用「同一会话 + 同一发送者」的，避免拿了别人刚发的东西。
-const recentLongText = new Map();   // `${type}:${group||''}:${user}` -> { text, ts }
+const recentLongText = new Map();   // `${type}:${group||''}:${user}` -> { text, ts, who, uid }
 const LONG_TEXT_MIN = 40;           // 少于 40 字的不算"提示词"（那是普通聊天）
 const LONG_TEXT_TTL_MS = 30 * 60 * 1000;
 const PROMPT_REF_RE = /(按照?|照着?|根据|参照|用)\s*(?:这个|这条|这条消息|上面|上面的|刚才|刚才的|提示词|这段|这段文字|上文|以上)|(?:照|按)(?:这个|上面|刚才)(?:的)?(?:来|做|生成|画)|按(?:提示词|脚本|分镜|要求)|按照?(?:提示词|脚本|分镜)/;
@@ -937,7 +937,8 @@ function rememberLongText(event, text) {
   const t = String(text || '').trim();
   if (t.length < LONG_TEXT_MIN) return;
   if (/^\//.test(t)) return;   // 命令不算
-  recentLongText.set(longTextKey(event), { text: t, ts: Date.now() });
+  // 记下是谁发的：群里有人说"根据樱羽艾玛的提示词"时，要能按名字/QQ 找到
+  recentLongText.set(longTextKey(event), { text: t, ts: Date.now(), who: ambientWho(event), uid: event.user_id });
   const now = Date.now();
   for (const [k, v] of recentLongText) {
     if (now - v.ts > LONG_TEXT_TTL_MS) recentLongText.delete(k);
@@ -952,14 +953,43 @@ function getRecentLongText(event) {
   return v.text;
 }
 
-/** 本条消息是否在指代"上文那段提示词"；是则返回拼接后的 prompt */
+/** 在同一个群里找「别人」最近的长提示词：
+ *  优先 @ 的那个人（at 段的 qq），其次文本里直接提到了某人的名字/群名片。 */
+function findOtherLongText(event, rawText) {
+  if (event.message_type !== 'group') return null;
+  const gid = String(event.group_id ?? '');
+  const now = Date.now();
+  const entries = [];
+  for (const [k, v] of recentLongText) {
+    if (!k.startsWith(`group:${gid}:`)) continue;       // 只在同一个群里找，不跨群
+    if (now - v.ts > LONG_TEXT_TTL_MS) { recentLongText.delete(k); continue; }
+    entries.push({ k, ...v });
+  }
+  if (!entries.length) return null;
+
+  // 1) 消息里 @ 了谁（at 段带 qq 号）
+  const segs = Array.isArray(event.message) ? event.message : [];
+  const atSeg = segs.find((x) => x && x.type === 'at' && x.data?.qq && String(x.data.qq) !== 'all');
+  if (atSeg) {
+    const hit = entries.find((e) => String(e.uid) === String(atSeg.data.qq));
+    if (hit) return hit;
+  }
+  // 2) 文本里提到名字/群名片（"根据樱羽艾玛的提示词…"）
+  const named = entries.find((e) => e.who && rawText.includes(e.who));
+  if (named) return named;
+  return null;
+}
+
+/** 本条消息是否在指代"上文那段提示词"；是则返回拼接后的 prompt。
+ *  找的人：先看"别人"（@ 或点名），再退回自己最近那条。 */
 function resolvePromptRef(event, rawText) {
   const text = String(rawText || '').trim();
   if (!PROMPT_REF_RE.test(text)) return null;
   if (text.length > 80) return null;          // 自己已经写得很长了，不需要指代
-  const long = getRecentLongText(event);
+  const other = findOtherLongText(event, text);
+  const long = other ? other.text : getRecentLongText(event);
   if (!long) return null;
-  return { prompt: `${text}\n\n${long}`, chars: long.length };
+  return { prompt: `${text}\n\n${long}`, chars: long.length, who: other ? other.who : '', fromOther: !!other };
 }
 
 // ---------- 私聊 B站：按需下载 / 视频分析 ----------
@@ -4264,6 +4294,13 @@ async function handleMessage(event) {
         return;
       }
     }
+  }
+
+  // 长文本先记下来（**在 @ 检查之前**）：群里别人发的长提示词没有 @ 机器人也要能被
+  // "根据某某的提示词生成视频"引用——之前只在 @ 之后记，导致别人的提示词根本没进表。
+  if (isGroup) {
+    const _peekText = extractPlainText(event.message);
+    if (_peekText) rememberLongText(event, _peekText);
   }
 
   // 群聊普通对话仍需 @ 机器人；私聊直接响应
