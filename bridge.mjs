@@ -955,6 +955,11 @@ function getRecentLongText(event) {
 
 /** 在同一个群里找「别人」最近的长提示词：
  *  优先 @ 的那个人（at 段的 qq），其次文本里直接提到了某人的名字/群名片。 */
+// 名字归一化：去空白/标点/符号/emoji，统一小写（群名片常带「【管理】」「🌸」之类）
+function normalizeName(x) {
+  return String(x || '').replace(/[\s\u200b-\u200f\ufe0f]|[\p{P}\p{S}]/gu, '').toLowerCase();
+}
+
 function findOtherLongText(event, rawText) {
   if (event.message_type !== 'group') return null;
   const gid = String(event.group_id ?? '');
@@ -963,30 +968,70 @@ function findOtherLongText(event, rawText) {
   for (const [k, v] of recentLongText) {
     if (!k.startsWith(`group:${gid}:`)) continue;       // 只在同一个群里找，不跨群
     if (now - v.ts > LONG_TEXT_TTL_MS) { recentLongText.delete(k); continue; }
+    if (String(v.uid) === String(event.user_id)) continue;   // 排除当前发送者自己
     entries.push({ k, ...v });
   }
   if (!entries.length) return null;
 
-  // 1) 消息里 @ 了谁（at 段带 qq 号）
+  // 1) 消息里 @ 了谁：**遍历所有 at**（群聊常见「@机器人 @A」，第一个 at 是机器人自己）
   const segs = Array.isArray(event.message) ? event.message : [];
-  const atSeg = segs.find((x) => x && x.type === 'at' && x.data?.qq && String(x.data.qq) !== 'all');
-  if (atSeg) {
-    const hit = entries.find((e) => String(e.uid) === String(atSeg.data.qq));
+  const botId = String(onebot.selfId || '');
+  const atQqs = segs
+    .filter((x) => x && x.type === 'at' && x.data?.qq && String(x.data.qq) !== 'all')
+    .map((x) => String(x.data.qq))
+    .filter((q) => q !== botId);
+  for (const qq of atQqs) {
+    const hit = entries.find((e) => String(e.uid) === qq);
     if (hit) return hit;
   }
-  // 2) 文本里提到名字/群名片（"根据樱羽艾玛的提示词…"）
-  const named = entries.find((e) => e.who && rawText.includes(e.who));
-  if (named) return named;
+
+  // 2) 文本里点名：「根据樱羽艾玛的提示词」「按某人的脚本」——归一化后匹配，取最新
+  const m = /(?:根据|按照?|照着?|使用?|用)\s*([^\s，,。.!！?？]{1,12}?)(?:的|生成的?|写的?|发的?|给的?)?\s*(?:提示词|脚本|分镜)/.exec(rawText);
+  if (m) {
+    const want = normalizeName(m[1]);
+    if (want.length >= 2) {
+      const hits = entries
+        .filter((e) => { const w = normalizeName(e.who); return w.length >= 2 && w.includes(want); })
+        .sort((a, b) => b.ts - a.ts);
+      if (hits.length) return hits[0];
+      return { notFound: true, who: m[1] };   // 明确点名但表里没有 → 调用方提示，别静默用自己
+    }
+  }
   return null;
 }
 
 /** 本条消息是否在指代"上文那段提示词"；是则返回拼接后的 prompt。
  *  找的人：先看"别人"（@ 或点名），再退回自己最近那条。 */
+/// 生成提示词解析：先看"回复的哪条消息"（最准），再看点名/@ 别人，最后自己最近的长文本
+async function resolveGenerationPrompt(event, rawText) {
+  const segs = Array.isArray(event.message) ? event.message : [];
+  const replySeg = segs.find((x) => x && x.type === 'reply');
+  if (replySeg) {
+    const id = replySeg.data?.id ?? replySeg.data?.message_id;
+    if (id !== undefined && id !== null) {
+      try {
+        const res = await onebot.callApi('get_msg', { message_id: id }, 6000);
+        const t = extractPlainText(res?.data?.message || '');
+        if (t && t.length >= 20) {
+          return { prompt: `${rawText}\n\n${t}`, source: 'reply', chars: t.length };
+        }
+      } catch (err) {
+        log('warn', `取引用消息失败（message_id=${id}）: ${err.message}`);
+      }
+    }
+  }
+  const vr = resolvePromptRef(event, rawText);
+  if (vr && vr.notFound) return vr;
+  if (vr) return { prompt: vr.prompt, source: vr.fromOther ? 'named-or-at' : 'self', chars: vr.chars, who: vr.who };
+  return null;
+}
+
 function resolvePromptRef(event, rawText) {
   const text = String(rawText || '').trim();
   if (!PROMPT_REF_RE.test(text)) return null;
   if (text.length > 80) return null;          // 自己已经写得很长了，不需要指代
   const other = findOtherLongText(event, text);
+  if (other && other.notFound) return { notFound: true, who: other.who };
   const long = other ? other.text : getRecentLongText(event);
   if (!long) return null;
   return { prompt: `${text}\n\n${long}`, chars: long.length, who: other ? other.who : '', fromOther: !!other };
@@ -4340,9 +4385,14 @@ async function handleMessage(event) {
     (!isGroup && isAdminUser && vidCfg.privateNatural) || (isGroup && vidCfg.groupNatural)
   )) {
     log('info', `收到视频生成请求 ${isGroup ? '群' : '私'}#${isGroup ? groupId : userId} 来自 ${userId}: "${rawText.slice(0, 60)}"`);
-    const _vr = resolvePromptRef(event, rawText);
-    if (_vr) log('info', `视频提示词取自上文（同发送者 ${_vr.chars} 字）：${_vr.prompt.slice(0, 80)}`);
-    handleVideoRequest(event, _vr ? _vr.prompt : rawText, isAdminUser, rawText).catch((err) => log('error', '视频生成处理异常:', err.message));
+    const _vp = await resolveGenerationPrompt(event, rawText);
+    if (_vp && _vp.notFound) {
+      const _msg = `🐋 没找到 ${_vp.who} 的提示词——可以 @ 他、或直接「回复」他那条消息再让我生成。`;
+      if (isGroup) onebot.sendGroupMsg(groupId, _msg); else onebot.sendPrivateMsg(userId, _msg);
+      return;
+    }
+    if (_vp) log('info', `视频提示词来源=${_vp.source}${_vp.who ? '（' + _vp.who + '）' : ''} ${_vp.chars} 字`);
+    handleVideoRequest(event, _vp ? _vp.prompt : rawText, isAdminUser, rawText).catch((err) => log('error', '视频生成处理异常:', err.message));
     return;
   }
 
@@ -4358,9 +4408,14 @@ async function handleMessage(event) {
   );
   if (naturalOk) {
     log('info', `收到自然语言${hasImage ? '图生图' : '文生图'}请求 ${isGroup ? '群' : '私'}#${isGroup ? groupId : userId} 来自 ${userId}: "${rawText.slice(0, 60)}"`);
-    const _ir = resolvePromptRef(event, rawText);
-    if (_ir) log('info', `生图提示词取自上文（同发送者 ${_ir.chars} 字）：${_ir.prompt.slice(0, 80)}`);
-    handleImageRequest(event, _ir ? _ir.prompt : rawText).catch((err) => log('error', '文生图处理异常:', err.message));
+    const _ip = await resolveGenerationPrompt(event, rawText);
+    if (_ip && _ip.notFound) {
+      const _msg = `🐋 没找到 ${_ip.who} 的提示词——可以 @ 他、或直接「回复」他那条消息再让我画。`;
+      if (isGroup) onebot.sendGroupMsg(groupId, _msg); else onebot.sendPrivateMsg(userId, _msg);
+      return;
+    }
+    if (_ip) log('info', `生图提示词来源=${_ip.source}${_ip.who ? '（' + _ip.who + '）' : ''} ${_ip.chars} 字`);
+    handleImageRequest(event, _ip ? _ip.prompt : rawText).catch((err) => log('error', '文生图处理异常:', err.message));
     return;
   }
 
