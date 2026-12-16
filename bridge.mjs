@@ -1083,7 +1083,8 @@ function startToolServer() {
       }
       if (req.url === '/tool/messages') {
         const limit = Math.max(1, Math.min(30, Number(body.limit) || 10));
-        const arr = event.message_type === 'group' ? (groupRecent.get(String(event.group_id ?? '')) || []) : [];
+        // groupRecent 的 key 是原始 event.group_id（number），不是字符串——String() 会查不到
+        const arr = event.message_type === 'group' ? (groupRecent.get(event.group_id) || []) : [];
         const messages = arr.slice(-limit).map((m) => ({ who: m.who, uid: m.uid, text: m.text, at: m.ts }));
         return send(200, { ok: true, messages });
       }
