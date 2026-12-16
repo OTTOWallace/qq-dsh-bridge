@@ -30,11 +30,17 @@ server.registerTool('generate_image', {
   title: '生成图片发到 QQ',
   description: '按画面描述生成一张图片，发到当前 QQ 对话。仅当用户明确要求画图/生图时调用。',
   inputSchema: {
-    prompt: z.string().describe('画面描述（完整、具体，含风格/比例等）'),
-    reference: z.string().optional().describe('可选：参考图 URL（通常来自 group_album_media 返回的 url），带上则走图生图'),
+    prompt: z.string().describe('画面描述（完整、具体，含风格/构图等）'),
+    aspect_ratio: z.string().optional().describe('可选：画幅比例，如 "16:9" / "9:16" / "1:1"（不写则由描述里的比例/默认决定）'),
+    references: z.array(z.string()).optional().describe('可选：参考图 URL 数组（来自 group_album_media / current_context.recent_images），带上则走图生图'),
+    reference: z.string().optional().describe('可选：单张参考图 URL（等价于 references 只有一张）'),
   },
-}, async ({ prompt, reference }) => {
-  const r = await callTool('/tool/image', reference ? { prompt, reference } : { prompt })
+}, async ({ prompt, aspect_ratio, references, reference }) => {
+  const body = { prompt }
+  if (aspect_ratio) body.aspect_ratio = aspect_ratio
+  if (Array.isArray(references) && references.length) body.references = references
+  else if (reference) body.reference = reference
+  const r = await callTool('/tool/image', body)
   return { content: [{ type: 'text', text: r.ok ? (r.note || '已提交') : ('失败：' + (r.error || '未知错误')) }] }
 })
 
@@ -43,11 +49,29 @@ server.registerTool('generate_video', {
   description: '按描述生成一段视频（2~30 秒，默认 10 秒），发到当前 QQ 对话。仅当用户明确要求生成视频时调用。',
   inputSchema: {
     prompt: z.string().describe('视频描述'),
-    seconds: z.number().int().min(2).max(30).optional().describe('时长（秒），2~30'),
+    seconds: z.number().int().min(2).max(30).optional().describe('时长（秒），2~30；不写用默认 10 秒'),
+    aspect_ratio: z.string().optional().describe('可选：画幅比例，如 "16:9" / "9:16"'),
+    references: z.array(z.string()).optional().describe('可选：参考图 URL 数组') ,
+    persona: z.boolean().optional().describe('可选：是否挂"大肥鱼"人设外观卡'),
   },
-}, async ({ prompt, seconds }) => {
-  const r = await callTool('/tool/video', { prompt, seconds })
+}, async ({ prompt, seconds, aspect_ratio, references, persona }) => {
+  const body = { prompt }
+  if (seconds !== undefined) body.seconds = seconds
+  if (aspect_ratio) body.aspect_ratio = aspect_ratio
+  if (Array.isArray(references) && references.length) body.references = references
+  if (typeof persona === 'boolean') body.persona = persona
+  const r = await callTool('/tool/video', body)
   return { content: [{ type: 'text', text: r.ok ? (r.note || '已提交') : ('失败：' + (r.error || '未知错误')) }] }
+})
+
+server.registerTool('current_context', {
+  title: '当前 QQ 消息上下文',
+  description: '返回当前这条 QQ 消息的上下文：发送者、@ 的人、被引用的消息、最近图片列表（带编号与 URL）。用来解析"第2张/上面那张/他的图/按提示词"等指代——先拿它，别猜。',
+  inputSchema: {},
+}, async () => {
+  const r = await callTool('/tool/context', {})
+  if (!r.ok) return { content: [{ type: 'text', text: '失败：' + (r.error || '未知错误') }] }
+  return { content: [{ type: 'text', text: JSON.stringify(r.context, null, 1) }] }
 })
 
 server.registerTool('group_album_list', {

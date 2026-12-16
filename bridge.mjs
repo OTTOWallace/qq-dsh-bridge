@@ -1074,8 +1074,12 @@ function startToolServer() {
         const prompt = String(body.prompt || '').trim();
         if (!prompt) return send(400, { error: 'prompt required' });
         if (!sensitiveAllowed(event)) return send(403, { error: '此功能仅对主人开放' });
-        const reference = String(body.reference || '').trim();
-        handleImageRequest(event, prompt, reference ? { referenceUrl: reference } : {})
+        const _opts = {};
+        if (body.aspect_ratio) _opts.aspect = String(body.aspect_ratio);
+        if (Array.isArray(body.references)) _opts.references = body.references.slice(0, 6);
+        else if (body.reference) _opts.references = [String(body.reference)];
+        const reference = _opts.references && _opts.references.length;
+        handleImageRequest(event, prompt, _opts)
           .catch((err) => log('error', 'MCP 生图异常:', err.message));
         return send(200, { ok: true, note: reference
           ? '图生图请求已提交（带参考图），图片会发到当前 QQ 对话'
@@ -1085,8 +1089,63 @@ function startToolServer() {
         const prompt = String(body.prompt || '').trim();
         if (!prompt) return send(400, { error: 'prompt required' });
         const isAdmin = (config.privateAdmin?.userIds || []).includes(event.user_id);
-        handleVideoRequest(event, prompt, isAdmin, prompt).catch((err) => log('error', 'MCP 视频异常:', err.message));
+        const _vopts = {};
+        if (body.aspect_ratio) _vopts.aspect = String(body.aspect_ratio);
+        if (body.seconds !== undefined) _vopts.seconds = body.seconds;
+        if (Array.isArray(body.references)) _vopts.references = body.references.slice(0, 6);
+        if (typeof body.persona === 'boolean') _vopts.persona = body.persona;
+        handleVideoRequest(event, prompt, isAdmin, prompt, _vopts).catch((err) => log('error', 'MCP 视频异常:', err.message));
         return send(200, { ok: true, note: '视频生成请求已提交（3-8 分钟），完成后发到当前 QQ 对话' });
+      }
+      if (req.url === '/tool/context') {
+        // 当前 QQ 消息的结构化上下文：发送者、@ 的人、引用的消息、最近图片（带编号+URL）
+        // 模型靠它解析"第2张/上面那张/按他发的图"这种指代，不用自己猜
+        const ev = event;
+        const segs = Array.isArray(ev.message) ? ev.message : [];
+        const botId = String(onebot.selfId || '');
+        const mentions = segs
+          .filter((x) => x && x.type === 'at' && x.data?.qq && String(x.data.qq) !== 'all' && String(x.data.qq) !== botId)
+          .map((x) => String(x.data.qq));
+        const ctx = {
+          chat_type: ev.message_type,
+          group_id: ev.group_id ?? null,
+          sender: { user_id: ev.user_id, name: ambientWho(ev) },
+          message: extractPlainText(ev.message).slice(0, 2000),
+          mentions,
+        };
+        const repSeg = segs.find((x) => x && x.type === 'reply');
+        if (repSeg) {
+          const id = repSeg.data?.id ?? repSeg.data?.message_id;
+          if (id !== undefined && id !== null) {
+            try {
+              const r = await onebot.callApi('get_msg', { message_id: id }, 8000);
+              const md = r?.data || {};
+              ctx.quoted = {
+                user_id: md.sender?.user_id ?? null,
+                name: (md.sender?.card && String(md.sender.card)) || (md.sender?.nickname && String(md.sender.nickname)) || '',
+                text: extractPlainText(md.message || []).slice(0, 2000),
+              };
+            } catch (err) { log('warn', '上下文取引用消息失败:', err.message); }
+          }
+        }
+        const imgs = [];
+        const hit = recentImageCache.get(`${chatKeyOf(ev)}:${ev.user_id}`);
+        if (hit && Date.now() - hit.at <= recentImageTtlMs()) {
+          for (const it of hit.items.slice(-6)) imgs.push({ from: 'sender', at: it.at, data: it.data });
+        }
+        if (ev.message_type === 'group') {
+          const g = groupImageCache.get(String(ev.group_id)) || [];
+          for (const it of g.slice(-6)) imgs.push({ from: 'group', sender: it.sender, at: it.at, data: it.data });
+        }
+        const seen = new Set(); const list = [];
+        for (const im of imgs) {
+          const url = String(im.data?.url || im.data?.file || '');
+          if (!url || seen.has(url)) continue;
+          seen.add(url);
+          list.push({ index: list.length + 1, from: im.from, sender: im.sender ?? null, url });
+        }
+        ctx.recent_images = list;
+        return send(200, { ok: true, context: ctx });
       }
       if (req.url === '/tool/album_list') {
         if (event.message_type !== 'group') return send(400, { error: '群相册只在群聊里可用' });
@@ -2006,6 +2065,30 @@ function resolveImageSize(prompt, fallback) {
   return { size: best || fallback, ratio, label };
 }
 
+// 比例字符串("9:16") → 最接近的生图尺寸（供 MCP 工具显式传 aspect_ratio）
+function sizeFromAspect(aspect, fallback) {
+  const m = /^(\d{1,2})\s*[:：]\s*(\d{1,2})$/.exec(String(aspect || '').trim());
+  if (!m) return null;
+  const w = Number(m[1]), h = Number(m[2]);
+  if (!w || !h || w > 64 || h > 64) return null;
+  const ratio = w / h;
+  let best = null, bestDiff = Infinity;
+  for (const item of IMAGE_SIZE_BY_RATIO) {
+    const d = Math.abs(ratio - item.ratio);
+    if (d < bestDiff) { bestDiff = d; best = item.size; }
+  }
+  return best ? { size: best, ratio, label: `${w}:${h}` } : null;
+}
+
+// 视频比例校验（Wan 接受 16:9 / 9:16 / 1:1 等；只放行 W:H 形式）
+function normalizeAspect(x) {
+  const m = /^(\d{1,2})\s*[:：]\s*(\d{1,2})$/.exec(String(x || '').trim());
+  if (!m) return '';
+  const w = Number(m[1]), h = Number(m[2]);
+  if (!w || !h || w > 64 || h > 64) return '';
+  return `${w}:${h}`;
+}
+
 async function generateImageText(prompt, cfg) {
   const url = `${cfg.baseURL}/v1/images/generations`;
   const res = await fetch(url, {
@@ -2645,16 +2728,26 @@ async function handleImageRequest(event, prompt, opts = {}) {
   // 纯提示词（"画一张戴帽子的橘猫"）一律文生图，绝不因为上下文里有图就当成图生图。
   // 多图规则：「第2张/图3」按点名取；「这几张/两张/都参考」取最近多张；否则取最近一张。
   // MCP 工具路径：模型从群相册拿到的参考图 URL（显式给了就直接用，不走"指代解析"）
+  // 显式参考图（MCP 工具传 URL，可多张）优先于"指代解析"
   let sel;
-  if (opts.referenceUrl) {
-    const buf = await downloadImage(opts.referenceUrl);
-    if (!buf) {
+  const refUrls = (Array.isArray(opts.references) && opts.references.length
+    ? opts.references
+    : (opts.referenceUrl ? [opts.referenceUrl] : []))
+    .filter((u) => typeof u === 'string' && /^https?:\/\//i.test(u)).slice(0, 6);
+  if (refUrls.length) {
+    const uris = [];
+    for (const u of refUrls) {
+      const buf = await downloadImage(u);
+      if (!buf) continue;
+      const mime = detectImageMime(buf) || 'image/jpeg';
+      uris.push(`data:${mime};base64,${buf.toString('base64')}`);
+    }
+    if (!uris.length) {
       const fail = '🎨 参考图下载失败，换一张或重新上传试试～';
       if (isGroup) onebot.sendGroupMsg(groupId, fail); else onebot.sendPrivateMsg(userId, fail);
       return;
     }
-    const mime = detectImageMime(buf) || 'image/jpeg';
-    sel = { uris: [`data:${mime};base64,${buf.toString('base64')}`], source: 'album', problem: null };
+    sel = { uris, source: 'mcp', problem: null };
   } else {
     sel = await selectReferenceImages(event, prompt);
   }
@@ -2681,7 +2774,8 @@ async function handleImageRequest(event, prompt, opts = {}) {
 
   // 诊断：确认传给模型的提示词是完整的（日志里 slice(0,60) 只是显示截断，
   // 但 12-11 用户反馈"提示词被截断"，需要能自证首尾都还在）
-  const sizeInfo = resolveImageSize(prompt, imageConfig().size);
+  const sizeInfo = (opts.aspect && sizeFromAspect(opts.aspect, imageConfig().size))
+    || resolveImageSize(prompt, imageConfig().size);
   log('info', `生图提示词 长度=${prompt.length} 画幅=${sizeInfo.label || '默认'}→${sizeInfo.size} 首=「${prompt.slice(0, 24)}」尾=「${prompt.slice(-24).replace(/\n/g, ' ')}」`);
 
   const withPersona = mentionsPersona(prompt);
@@ -3026,7 +3120,7 @@ function parseRequestedDuration(rawText) {
   return null;
 }
 
-async function handleVideoRequest(event, text, isAdminUser, rawRequest = '') {
+async function handleVideoRequest(event, text, isAdminUser, rawRequest = '', opts = {}) {
   if (!sensitiveAllowed(event)) {
     log('info', `视频被 owner 策略拦下（privateAllow.sensitiveRequireOwner=true）: 用户 ${event.user_id}`);
     if (event.message_type === 'group') onebot.sendGroupMsg(event.group_id, '🎬 私聊里这个功能只对主人开放～');
@@ -3073,12 +3167,22 @@ async function handleVideoRequest(event, text, isAdminUser, rawRequest = '') {
   try {
 
   // 参数：比例 / 秒数（Wan 3.0：duration 2–30 秒整数；resolution 480P/720P/1080P）
-  const aspect = /竖屏|竖版|竖向|9[:：]16|手机屏/.test(text) ? '9:16' : (/横屏|横版|16[:：]9/.test(text) ? '16:9' : cfg.aspectRatio);
+  const aspect = normalizeAspect(opts.aspect) || (/竖屏|竖版|竖向|9[:：]16|手机屏/.test(text) ? '9:16' : (/横屏|横版|16[:：]9/.test(text) ? '16:9' : cfg.aspectRatio));
 
   let seconds = Number(cfg.seconds) || 10;
   if (requestedSec !== null) seconds = Math.min(30, Math.max(2, Math.round(requestedSec)));
+  if (opts.seconds !== undefined && opts.seconds !== null && requestedSec === null) {
+    const os = Number(opts.seconds);
+    if (Number.isFinite(os) && os > 30) {
+      reply(`🎬 视频最长支持 30 秒，你要求的 ${Math.round(os)} 秒超出上限，本次未发起生成。\n` +
+        '如需更长视频，请拆成多段 ≤30 秒的分镜，再分段发给我。');
+      log('info', `MCP 视频超长被拒：${os}s > 30s`);
+      return;
+    }
+    if (Number.isFinite(os)) seconds = Math.min(30, Math.max(2, Math.round(os)));
+  }
 
-  const withPersona = mentionsPersona(text);
+  const withPersona = typeof opts.persona === 'boolean' ? opts.persona : mentionsPersona(text);
 
   // 参考图来源和 GPT 生图走同一套：本条消息自带图 → 该用户在会话 TTL 内发过的图（"上面这张图"）→ 群内最近图。
   // 旧逻辑只读本条消息的图，用户先发猫图、下一条才说"你和上面这张图上的猫玩耍"时猫图直接丢了，
@@ -3086,7 +3190,23 @@ async function handleVideoRequest(event, text, isAdminUser, rawRequest = '') {
   const refLimit = Math.min(10, Math.max(1, Number(cfg.maxRefImages) || 4));
   const ctxTtlMs = cfg.contextTtlMinutes * 60 * 1000;
   const ctxBatchMs = cfg.contextBatchMinutes * 60 * 1000;
-  const sel = await selectReferenceImages(event, text, { limit: refLimit, ttlMs: ctxTtlMs, batchMs: ctxBatchMs });
+  // 显式参考图（MCP 工具传 URL）优先于指代解析
+  const vRefUrls = (Array.isArray(opts.references) ? opts.references : [])
+    .filter((u) => typeof u === 'string' && /^https?:\/\//i.test(u)).slice(0, refLimit);
+  let sel;
+  if (vRefUrls.length) {
+    const uris = [];
+    for (const u of vRefUrls) {
+      const buf = await downloadImage(u);
+      if (!buf) continue;
+      const mime = detectImageMime(buf) || 'image/jpeg';
+      uris.push(`data:${mime};base64,${buf.toString('base64')}`);
+    }
+    if (uris.length) sel = { uris, source: 'mcp', problem: null };
+    else sel = await selectReferenceImages(event, text, { limit: refLimit, ttlMs: ctxTtlMs, batchMs: ctxBatchMs });
+  } else {
+    sel = await selectReferenceImages(event, text, { limit: refLimit, ttlMs: ctxTtlMs, batchMs: ctxBatchMs });
+  }
   // 提到"图"却没有可用素材：不要硬拍（以前会当纯文生视频，生成一堆和素材无关的画面）
   if (sel.source === 'none' && /图\s*[一二两三四五六七八九十0-9]|第\s*[一二两三四五六七八九十0-9]\s*[张幅个帧]|这张图|那张图|上面的图|楼上的图|刚发的图/.test(text)) {
     reply(`🎬 这次只收到文字，没带图，我这边也找不到对应的图（用户图只在 ${cfg.contextTtlMinutes} 分钟内有效）。` +
