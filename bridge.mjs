@@ -2773,7 +2773,59 @@ async function animeifyReferenceImages(uris) {
   return out;
 }
 
-async function handleVideoRequest(event, text, isAdminUser) {
+// ---------- 视频时长解析（GPT-6.3 + Gemini 审查后重写） ----------
+// 规则（两家共识）：
+//   · 支持复合时长「1分30秒」、中文数字「两分钟/四十秒/一分半/半小时」
+//   · 先拿原始数值判 >30 再取整（30.1 秒不能被 round 成 30 放过）
+//   · 只认「秒/分钟」，不认裸 s / min —— "80s年代"/"4090s" 这类会被误伤
+//   · 只解析「用户本条请求」的原文，不看拼接进来的上文分镜脚本
+const CN_NUM = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+
+function cnToNum(str) {
+  const s = String(str || '').trim();
+  if (!s) return null;
+  if (/^\d+(?:\.\d+)?$/.test(s)) return Number(s);
+  if (s === '十') return 10;
+  if (s.length === 1 && CN_NUM[s] !== undefined) return CN_NUM[s];
+  const m = /^(.)?十(.)?$/.exec(s);            // 十五 / 二十 / 三十五
+  if (m) {
+    const a = m[1] ? CN_NUM[m[1]] : 1;
+    const b = m[2] ? CN_NUM[m[2]] : 0;
+    if (a !== undefined && b !== undefined) return a * 10 + b;
+  }
+  return null;
+}
+
+/** 从「用户原始请求」里解析要求的时长（秒）。返回 number | null（不取整） */
+function parseRequestedDuration(rawText) {
+  const t = String(rawText || '');
+  if (!t) return null;
+  if (/半\s*个?\s*小时/.test(t)) return 30 * 60;    // 半小时
+  if (/半\s*分钟/.test(t)) return 30;              // 半分钟
+
+  const NUM = '([0-9]+(?:\\.[0-9]+)?|[零一二三四五六七八九十两]{1,3})';
+  // ① 复合："1分30秒" / "1分钟20秒" / "一分半"
+  let m = new RegExp(NUM + '\\s*分(?:钟)?\\s*(半|' + NUM.replace(/^[()]|[()]$/g, '') + ')\\s*秒?').exec(t);
+  if (m) {
+    const min = cnToNum(m[1]);
+    const sec = m[2] === '半' ? 30 : cnToNum(m[2]);
+    if (min !== null && sec !== null) return min * 60 + sec;
+  }
+  // ② 只有分钟
+  m = new RegExp(NUM + '\\s*(?:分钟|分(?![镜段组]))').exec(t);
+  if (m) {
+    const v = cnToNum(m[1]);
+    if (v !== null) return v * 60;
+  }
+  // ③ 只有秒（阿拉伯 / 中文）
+  m = /([0-9]+(?:\.[0-9]+)?)\s*秒/.exec(t);
+  if (m) return Number(m[1]);
+  m = /([零一二三四五六七八九十两]{1,3})\s*秒/.exec(t);
+  if (m) return cnToNum(m[1]);
+  return null;
+}
+
+async function handleVideoRequest(event, text, isAdminUser, rawRequest = '') {
   if (!sensitiveAllowed(event)) {
     log('info', `视频被 owner 策略拦下（privateAllow.sensitiveRequireOwner=true）: 用户 ${event.user_id}`);
     if (event.message_type === 'group') onebot.sendGroupMsg(event.group_id, '🎬 私聊里这个功能只对主人开放～');
@@ -2787,6 +2839,16 @@ async function handleVideoRequest(event, text, isAdminUser) {
   const reply = (msg) => (isGroup ? onebot.sendGroupMsg(groupId, msg) : onebot.sendPrivateMsg(userId, msg));
 
   if (!VIDEO_API_KEY) { reply('🎬 未配置阿里云 DASHSCOPE_API_KEY，无法生成视频'); return; }
+
+  // 超长时长校验必须前置：在任何冷却登记 / 并发占位之前，否则会误删别人的冷却。
+  // 「用户原始请求」（rawRequest）由调用方传入，是没拼接上文提示词的那段原文。
+  const requestedSec = parseRequestedDuration(rawRequest || text);
+  if (requestedSec !== null && requestedSec > 30) {
+    reply(`🎬 视频最长支持 30 秒，你要求的 ${Math.round(requestedSec)} 秒超出上限，本次未发起生成。\n` +
+      '如需更长视频，请拆成多段 ≤30 秒的分镜，再分段发给我。');
+    log('info', `视频请求超长被拒：要求 ${requestedSec}s > 30s（${String(rawRequest || text).slice(0, 60)}）`);
+    return;
+  }
 
   if (!isAdminUser) {
     const last = lastVideoAt.get(userId) || 0;
@@ -2812,28 +2874,8 @@ async function handleVideoRequest(event, text, isAdminUser) {
   // 参数：比例 / 秒数（Wan 3.0：duration 2–30 秒整数；resolution 480P/720P/1080P）
   const aspect = /竖屏|竖版|竖向|9[:：]16|手机屏/.test(text) ? '9:16' : (/横屏|横版|16[:：]9/.test(text) ? '16:9' : cfg.aspectRatio);
 
-  // 超长时长：Wan 上限 30 秒（API 报 "duration must be -1 or in [2,30]"）。
-  // 只解析「用户本条请求」这一段（拼接的上文提示词里可能写着"总时长 180 秒"，
-  // 那是分镜清单，不代表这次要生成 180 秒）。
-  const reqPart = String(text || '').split('\n\n')[0] || '';
-  let requestedSec = null;
-  {
-    const mSec = /(\d+(?:\.\d+)?)\s*(?:秒|s\b)/i.exec(reqPart);
-    const mMin = /(\d+(?:\.\d+)?)\s*(?:分钟|min\b)/i.exec(reqPart);
-    if (mSec) requestedSec = Math.round(Number(mSec[1]));
-    else if (mMin) requestedSec = Math.round(Number(mMin[1]) * 60);
-  }
-  if (requestedSec !== null && requestedSec > 30) {
-    reply(`🎬 视频最长只能生成 30 秒，你要的 ${requestedSec} 秒超出上限了。\n` +
-      '要更长时间的话得自己分镜：把长视频拆成每段 ≤30 秒的镜头，一段一段地让我生成。这次先不做了。');
-    log('info', `视频请求超长被拒：要求 ${requestedSec}s > 30s（${text.slice(0, 60)}）`);
-    lastVideoAt.delete(userId);   // 超长被拒不算冷却（外层 finally 会负责 videoBusy--）
-    return;
-  }
-
   let seconds = Number(cfg.seconds) || 10;
-  if (requestedSec !== null) seconds = requestedSec;
-  seconds = Math.min(30, Math.max(2, Math.round(seconds)));
+  if (requestedSec !== null) seconds = Math.min(30, Math.max(2, Math.round(requestedSec)));
 
   const withPersona = mentionsPersona(text);
 
@@ -4263,7 +4305,7 @@ async function handleMessage(event) {
     log('info', `收到视频生成请求 ${isGroup ? '群' : '私'}#${isGroup ? groupId : userId} 来自 ${userId}: "${rawText.slice(0, 60)}"`);
     const _vr = resolvePromptRef(event, rawText);
     if (_vr) log('info', `视频提示词取自上文（同发送者 ${_vr.chars} 字）：${_vr.prompt.slice(0, 80)}`);
-    handleVideoRequest(event, _vr ? _vr.prompt : rawText, isAdminUser).catch((err) => log('error', '视频生成处理异常:', err.message));
+    handleVideoRequest(event, _vr ? _vr.prompt : rawText, isAdminUser, rawText).catch((err) => log('error', '视频生成处理异常:', err.message));
     return;
   }
 
