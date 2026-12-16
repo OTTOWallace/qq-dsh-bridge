@@ -920,6 +920,48 @@ function biliScopeAllowed(event) {
   return cfg.privateEnabled === true;
 }
 
+// ---------- 「按上文提示词」指代 ----------
+// 用户常常先发一大段分镜/提示词，再 @ 一句"按照提示词生成视频"。
+// 生成路径只读本条消息，所以要在这一条里把上文那段取回来（同发送者，TTL 30 分钟）。
+// 只用「同一会话 + 同一发送者」的，避免拿了别人刚发的东西。
+const recentLongText = new Map();   // `${type}:${group||''}:${user}` -> { text, ts }
+const LONG_TEXT_MIN = 40;           // 少于 40 字的不算"提示词"（那是普通聊天）
+const LONG_TEXT_TTL_MS = 30 * 60 * 1000;
+const PROMPT_REF_RE = /(按照?|照着?|根据|参照|用)\s*(?:这个|这条|这条消息|上面|上面的|刚才|刚才的|提示词|这段|这段文字|上文|以上)|(?:照|按)(?:这个|上面|刚才)(?:的)?(?:来|做|生成|画)|按(?:提示词|脚本|分镜|要求)|按照?(?:提示词|脚本|分镜)/;
+
+function longTextKey(event) {
+  return `${event.message_type}:${event.group_id ?? ''}:${event.user_id}`;
+}
+
+function rememberLongText(event, text) {
+  const t = String(text || '').trim();
+  if (t.length < LONG_TEXT_MIN) return;
+  if (/^\//.test(t)) return;   // 命令不算
+  recentLongText.set(longTextKey(event), { text: t, ts: Date.now() });
+  const now = Date.now();
+  for (const [k, v] of recentLongText) {
+    if (now - v.ts > LONG_TEXT_TTL_MS) recentLongText.delete(k);
+  }
+}
+
+function getRecentLongText(event) {
+  const key = longTextKey(event);
+  const v = recentLongText.get(key);
+  if (!v) return null;
+  if (Date.now() - v.ts > LONG_TEXT_TTL_MS) { recentLongText.delete(key); return null; }
+  return v.text;
+}
+
+/** 本条消息是否在指代"上文那段提示词"；是则返回拼接后的 prompt */
+function resolvePromptRef(event, rawText) {
+  const text = String(rawText || '').trim();
+  if (!PROMPT_REF_RE.test(text)) return null;
+  if (text.length > 80) return null;          // 自己已经写得很长了，不需要指代
+  const long = getRecentLongText(event);
+  if (!long) return null;
+  return { prompt: `${text}\n\n${long}`, chars: long.length };
+}
+
 // ---------- 私聊 B站：按需下载 / 视频分析 ----------
 // 五家评审定稿的语义：
 //   裸链接或卡片 → 只登记候选，不下载（"我不说就不下"）
@@ -4170,6 +4212,9 @@ async function handleMessage(event) {
   const hasImage = messageHasImage(event.message);
   if (!rawText && !hasImage) return;
 
+  // 记下这条（若够长）作为"上文提示词"，供稍后的"按提示词生成…"取用
+  rememberLongText(event, rawText);
+
   // 查询余额：私聊管理员，或白名单群内 @机器人
   const isAdminUser = (config.privateAdmin?.userIds || []).includes(userId);
   // 老张余额：明确要求查 + 提到 Claude / 老张 等（账户共用）
@@ -4197,7 +4242,9 @@ async function handleMessage(event) {
     (!isGroup && isAdminUser && vidCfg.privateNatural) || (isGroup && vidCfg.groupNatural)
   )) {
     log('info', `收到视频生成请求 ${isGroup ? '群' : '私'}#${isGroup ? groupId : userId} 来自 ${userId}: "${rawText.slice(0, 60)}"`);
-    handleVideoRequest(event, rawText, isAdminUser).catch((err) => log('error', '视频生成处理异常:', err.message));
+    const _vr = resolvePromptRef(event, rawText);
+    if (_vr) log('info', `视频提示词取自上文（同发送者 ${_vr.chars} 字）：${_vr.prompt.slice(0, 80)}`);
+    handleVideoRequest(event, _vr ? _vr.prompt : rawText, isAdminUser).catch((err) => log('error', '视频生成处理异常:', err.message));
     return;
   }
 
@@ -4213,7 +4260,9 @@ async function handleMessage(event) {
   );
   if (naturalOk) {
     log('info', `收到自然语言${hasImage ? '图生图' : '文生图'}请求 ${isGroup ? '群' : '私'}#${isGroup ? groupId : userId} 来自 ${userId}: "${rawText.slice(0, 60)}"`);
-    handleImageRequest(event, rawText).catch((err) => log('error', '文生图处理异常:', err.message));
+    const _ir = resolvePromptRef(event, rawText);
+    if (_ir) log('info', `生图提示词取自上文（同发送者 ${_ir.chars} 字）：${_ir.prompt.slice(0, 80)}`);
+    handleImageRequest(event, _ir ? _ir.prompt : rawText).catch((err) => log('error', '文生图处理异常:', err.message));
     return;
   }
 
