@@ -20,7 +20,8 @@ import { createWriteStream } from 'node:fs';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import crypto from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync, statSync } from 'node:fs';
+import http from 'node:http';
+import { existsSync, readFileSync, writeFileSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync, statSync, mkdirSync } from 'node:fs';
 import fsp from 'node:fs/promises';
 import readline from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -1035,6 +1036,66 @@ function resolvePromptRef(event, rawText) {
   const long = other ? other.text : getRecentLongText(event);
   if (!long) return null;
   return { prompt: `${text}\n\n${long}`, chars: long.length, who: other ? other.who : '', fromOther: !!other };
+}
+
+// ---------- MCP 工具桥：本地 HTTP，把 QQ 能力暴露成 DSH 的 MCP 工具 ----------
+// 架构：DSH agent（qqagent）→ MCP server（stdio）→ HTTP 127.0.0.1:3082 → 桥接（root）
+// 模型只能传"要做什么"，"对谁做/能不能做"由桥接用最近一次 QQ 会话上下文裁决。
+let lastToolEvent = null;   // 最近一次进入 agent 的消息（MCP 工具调用时的 QQ 上下文）
+
+function startToolServer() {
+  const port = Number(config.mcpTools?.port) || 3082;
+  const tokenPath = '/opt/qq-bridge-mcp/token';
+  const token = crypto.randomBytes(24).toString('hex');
+  try {
+    mkdirSync('/opt/qq-bridge-mcp', { recursive: true });
+    writeFileSync(tokenPath, token, { mode: 0o644 });
+  } catch (err) {
+    log('warn', '写 MCP 工具 token 失败（工具不可用）:', err.message);
+    return;
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const send = (code, obj) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); };
+    try {
+      if (req.headers['x-tool-token'] !== token) return send(401, { error: 'unauthorized' });
+      if (req.method !== 'POST') return send(405, { error: 'method not allowed' });
+      const chunks = []; let size = 0;
+      for await (const c of req) { size += c.length; if (size > 64 * 1024) return send(413, { error: 'too large' }); chunks.push(c); }
+      let body = {};
+      try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch { return send(400, { error: 'bad json' }); }
+      const event = lastToolEvent;
+      if (!event) return send(409, { error: '还没有 QQ 会话上下文' });
+
+      if (req.url === '/tool/image') {
+        const prompt = String(body.prompt || '').trim();
+        if (!prompt) return send(400, { error: 'prompt required' });
+        if (!sensitiveAllowed(event)) return send(403, { error: '此功能仅对主人开放' });
+        handleImageRequest(event, prompt).catch((err) => log('error', 'MCP 生图异常:', err.message));
+        return send(200, { ok: true, note: '生图请求已提交，图片会发到当前 QQ 对话（约 1-2 分钟）' });
+      }
+      if (req.url === '/tool/video') {
+        const prompt = String(body.prompt || '').trim();
+        if (!prompt) return send(400, { error: 'prompt required' });
+        const isAdmin = (config.privateAdmin?.userIds || []).includes(event.user_id);
+        handleVideoRequest(event, prompt, isAdmin, prompt).catch((err) => log('error', 'MCP 视频异常:', err.message));
+        return send(200, { ok: true, note: '视频生成请求已提交（3-8 分钟），完成后发到当前 QQ 对话' });
+      }
+      if (req.url === '/tool/messages') {
+        const limit = Math.max(1, Math.min(30, Number(body.limit) || 10));
+        const arr = event.message_type === 'group' ? (groupRecent.get(String(event.group_id ?? '')) || []) : [];
+        const messages = arr.slice(-limit).map((m) => ({ who: m.who, uid: m.uid, text: m.text, at: m.ts }));
+        return send(200, { ok: true, messages });
+      }
+      return send(404, { error: 'unknown tool' });
+    } catch (err) {
+      log('warn', 'MCP 工具服务异常:', err.message);
+      return send(500, { error: err.message });
+    }
+  });
+  server.on('error', (err) => log('warn', 'MCP 工具服务启动失败:', err.message));
+  server.listen(port, '127.0.0.1', () => log('info', `MCP 工具服务已开: 127.0.0.1:${port}`));
+  if (server.unref) server.unref();
 }
 
 // ---------- 私聊 B站：按需下载 / 视频分析 ----------
@@ -4543,6 +4604,7 @@ async function handleMessage(event) {
     return;
   }
 
+  lastToolEvent = event;   // MCP 工具调用时的 QQ 上下文（最近一条进入 agent 的消息）
   sessions.enqueue(sessionId, blocks, reply, dsh, showReasoning, ctxBase, event);
 }
 
@@ -4706,6 +4768,7 @@ setTimeout(async () => {
   try { unlinkSync(path.join(__dirname, '.last-init-error')); } catch {}
   try { unlinkSync(path.join(__dirname, '.init-fail-count')); } catch {}
   onebot.connect();
+  startToolServer();
   // 内存升级到 4G 后：deep 系列预启动常驻，/deepdark 首条不用再等实例冷启动
   if (config.deepdark?.prewarm !== false) {
     setTimeout(() => {
