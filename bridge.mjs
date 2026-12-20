@@ -21,7 +21,7 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { existsSync, readFileSync, writeFileSync, appendFileSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync, statSync, mkdirSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, appendFileSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync, statSync, mkdirSync, readdirSync, chmodSync } from 'node:fs';
 import fsp from 'node:fs/promises';
 import readline from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -1074,18 +1074,24 @@ function shadowFilePath(now = Date.now()) {
   return path.join(__dirname, `shadow-router-${ymd}.jsonl`);
 }
 
+let shadowLastPrune = 0;
 function pruneShadowFiles() {
   try {
     const cutoff = Date.now() - SHADOW_RETENTION_DAYS * 24 * 3600 * 1000;
     for (const f of readdirSync(__dirname)) {
       if (!/^shadow-router-\d{8}\.jsonl$/.test(f)) continue;
       const p = path.join(__dirname, f);
-      try { if (statSync(p).mtimeMs < cutoff) unlinkSync(p); } catch {}
+      try {
+        if (statSync(p).mtimeMs < cutoff) { unlinkSync(p); continue; }
+        // 0o600 只在创建时生效：老文件显式收紧权限
+        if ((statSync(p).mode & 0o777) !== 0o600) chmodSync(p, 0o600);
+      } catch {}
     }
   } catch {}
 }
 
 let shadowInflight = 0;
+let shadowDropped = 0;
 
 async function shadowClassify(text) {
   const res = await fetch('https://api.deepseek.com/chat/completions', {
@@ -1103,27 +1109,47 @@ async function shadowClassify(text) {
     }),
     signal: AbortSignal.timeout(5000),
   });
+  if (!res.ok) {
+    const body = await res.text().catch(() => '');
+    const e = new Error(`shadow HTTP ${res.status}: ${body.slice(0, 120)}`);
+    e.httpStatus = res.status;
+    throw e;
+  }
   const j = await res.json().catch(() => ({}));
   const raw = j?.choices?.[0]?.message?.content || '';
   const m = /{[\s\S]*}/.exec(raw);
   if (!m) throw new Error('shadow 返回非 JSON: ' + raw.slice(0, 80));
   const o = JSON.parse(m[0]);
+  const action = String(o.action || '').toLowerCase();
+  if (!['image', 'video', 'chat', 'none'].includes(action)) {
+    const e = new Error('shadow action 非法: ' + action);
+    e.invalidAction = true;
+    throw e;
+  }
+  const conf = Number(o.confidence);
   return {
-    action: String(o.action || ''),
-    confidence: Number(o.confidence) || 0,
+    action,
+    confidence: Number.isFinite(conf) ? Math.max(0, Math.min(1, conf)) : 0,
     reason: String(o.reason || '').slice(0, 120),
   };
 }
 
 async function shadowRouter(text, meta = {}) {
   if (config.shadowRouter?.enabled === false) return;
-  if (shadowInflight >= SHADOW_MAX_INFLIGHT) return;   // 并发上限：不拖垮主链路
+  if (shadowInflight >= SHADOW_MAX_INFLIGHT) {
+    shadowDropped++;                                    // 并发满了：计数，不静默
+    if (shadowDropped % 10 === 1) log('info', `[shadow] 并发已满，跳过累计 ${shadowDropped} 条`);
+    return;
+  }
   shadowInflight++;
   const t0 = Date.now();
   try {
     const ruleRaw = ruleRouteOf(text);
     const rule = normAction(ruleRaw === 'chat' ? 'no_media' : ruleRaw);
-    const llmRaw = await shadowClassify(text);
+    // 给 LLM 一点点上下文（带没带图 / 有没有引用），否则"把这张图改成水彩"这种它没法判断
+    const ctxBit = (meta.hasImage ? `[本条带图片${meta.hasImageCount ? '×' + meta.hasImageCount : ''}] ` : '')
+      + (meta.hasReply ? '[本条是回复引用某条消息] ' : '');
+    const llmRaw = await shadowClassify(ctxBit + text);
     const llm = normAction(llmRaw.action);
     const agree = llm === rule;
     const rec = {
@@ -1144,12 +1170,17 @@ async function shadowRouter(text, meta = {}) {
     };
     appendFileSync(shadowFilePath(), JSON.stringify(rec) + '\n', { mode: 0o600 });
     if (!agree) log('info', `[shadow] 分歧 rule=${rule} llm=${llm}(${llmRaw.action},${llmRaw.confidence}) "${String(text).slice(0, 60)}"`);
-    pruneShadowFiles();
+    if (Date.now() - shadowLastPrune > 3600 * 1000) { shadowLastPrune = Date.now(); pruneShadowFiles(); }   // 每小时一次
   } catch (err) {
     try {
+      const errorType = err.invalidAction ? 'invalid_action'
+        : err.httpStatus ? `http_${err.httpStatus}`
+          : /timeout|aborted|abort/i.test(String(err.name + ' ' + err.message)) ? 'timeout' : 'parse';
       appendFileSync(shadowFilePath(), JSON.stringify({
         ts: new Date().toISOString(), v: 2, msg_id: meta.msgId ?? null, chat: meta.chat || null,
-        parse_ok: false, error: String(err.message || '').slice(0, 120), latency_ms: Date.now() - t0,
+        is_group: meta.isGroup ?? null, has_image: meta.hasImage ?? null, has_reply: meta.hasReply ?? null,
+        parse_ok: false, error_type: errorType, http_status: err.httpStatus ?? null,
+        error: String(err.message || '').slice(0, 120), latency_ms: Date.now() - t0,
         model: 'deepseek-flash', prompt_v: SHADOW_VERSION, text: String(text).slice(0, 300),
       }) + '\n', { mode: 0o600 });
     } catch {}
@@ -4722,6 +4753,14 @@ async function handleMessage(event) {
   const hasImage = messageHasImage(event.message);
   if (!rawText && !hasImage) return;
 
+  // 彩蛋（主人钦定）：@机器人 说 "is this true?" → 固定回一句英文
+  if (/^\s*is\s+this\s+true\s*[?？!！.。]*\s*$/i.test(rawText)) {
+    const easter = 'Ask DeepSeek is currently available only to Premium and Premium+ subscribers. Subscribe to unlock this feature.';
+    if (isGroup) onebot.sendGroupMsg(groupId, easter); else onebot.sendPrivateMsg(userId, easter);
+    log('info', `彩蛋 is-this-true：${isGroup ? '群' + groupId : '私聊 ' + userId}`);
+    return;
+  }
+
   // 影子模式：旁路 LLM 判定（不阻塞主流程、不改行为；只记账用于和规则对比）
   if (rawText) {
     void shadowRouter(rawText, {
@@ -4731,7 +4770,8 @@ async function handleMessage(event) {
       hasImage: hasImage === true,
       hasReply: Array.isArray(event.message) && event.message.some((x) => x && x.type === 'reply'),
       msgId: event.message_id ?? null,
-    });
+      hasImageCount: allImageSegmentData(event.message).length,
+    }).catch(() => {});
   }
 
   // 记下这条（若够长）作为"上文提示词"，供稍后的"按提示词生成…"取用
