@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """把二维码图片 + 解码链接发到管理员邮箱（供 qr-push.sh 调用）"""
-import sys, smtplib, ssl
+import os, sys, smtplib, ssl
 from email.message import EmailMessage
 from email.utils import formatdate
 
@@ -16,7 +16,9 @@ for line in open('/root/qq-dsh-bridge/alert.conf', encoding='utf-8'):
     conf[k.strip()] = v.strip()
 
 user, pwd = conf['SMTP_USER'], conf['SMTP_PASS']
-to = conf.get('ALERT_TO', '2423979@qq.com')
+to = os.environ.get('QR_MAIL_TO', '').strip() or conf.get('ALERT_TO', '').strip()
+if not to:
+    raise SystemExit('qr-mail: 请设置 QR_MAIL_TO 环境变量或 alert.conf 的 ALERT_TO')
 qr = open(qr_path, 'rb').read()
 
 msg = EmailMessage()

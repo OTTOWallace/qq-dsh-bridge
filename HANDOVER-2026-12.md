@@ -34,7 +34,7 @@ QQ ⇄ NapCat(OneBot 11, ws://127.0.0.1:3001)
 | 会话文件 | `/var/lib/qqagent/sessions/` |
 | 邮件告警配置 | `/root/qq-dsh-bridge/alert.conf`（0600） |
 
-**服务**：`qq-dsh-bridge`（root）、`nc_208894748`（NapCat）、`dsh-web`（:3081）、`dsh-gate`（:3080）
+**服务**：`qq-dsh-bridge`（root）、`nc_BOT_QQ`（NapCat）、`dsh-web`（:3081）、`dsh-gate`（:3080）
 
 **版本**：Node v24.22.3 / NapCat Core 4.18.41 / QQ 3.2.34-53644 / DSH 0.2.2-rc.5 / ffmpeg 8.0.1
 
