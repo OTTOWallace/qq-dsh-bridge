@@ -1301,7 +1301,49 @@ function startToolServer() {
           list.push({ index: list.length + 1, from: im.from, sender: im.sender ?? null, url });
         }
         ctx.recent_images = list;
+        // B站最近登记（私聊才有）：给 agent 判断"这个视频"指什么
+        if (ev.message_type === 'private') {
+          const b = privateBiliRef.get(biliPrivateKeyOf(ev));
+          if (b && Date.now() - b.ts <= biliConfig().privateCacheTtlMs) {
+            ctx.bili_recent = { url: b.url, bvid: b.bvid || '', age_min: Math.round((Date.now() - b.ts) / 60000) };
+          }
+        }
         return send(200, { ok: true, context: ctx });
+      }
+      if (req.url === '/tool/bili_analyze') {
+        // 模型想分析 B站 视频时调用：证据校验在代码里（模型不能凭空造来源）
+        const ev = event;
+        if (ev.message_type !== 'private') return send(400, { error: 'B站 分析工具仅私聊可用' });
+        const allow = biliConfig().privateAllowList || [];
+        if (!allow.includes(Number(ev.user_id))) return send(400, { error: '不在 B站 私聊白名单' });
+        const rawText = extractPlainText(ev.message);
+        const picked = await pickPrivateBiliRef(ev);
+        const urlArg = String(body.url || '').trim();
+        const urlInArg = urlArg ? ((urlArg.match(BILI_URL_RE) || [])[0] || '') : '';
+        let ref = null;
+        if (urlArg && !urlInArg) return send(400, { error: '不是 B站 链接（需要 bilibili.com / b23.tv / BV 号）' });
+        if (urlInArg) {
+          // 来源校验（模型不能凭空造 / 不能用一个旧候选来绕过门控）：
+          const inText = rawText.includes(urlInArg);
+          const isQuoted = picked.source === 'quote' && !!(picked.ref && picked.ref.url === urlInArg);
+          const isRecent = picked.source === 'recent' && !!(picked.ref && picked.ref.url === urlInArg)
+            && (BILI_DEICTIC_RE.test(rawText) || BILI_PURE_CMD_RE.test(rawText.trim()) || BILI_PURE_DL_RE.test(rawText.trim()));
+          if (!inText && !isQuoted && !isRecent) return send(400, { error: '这个 B站 链接不在当前消息/引用里，也不是当前指代的对象' });
+          ref = { url: urlInArg, title: '' };
+        } else if (picked.source === 'quote' && picked.ref) {
+          ref = picked.ref;
+        } else if (picked.ref && picked.source === 'recent'
+          && (BILI_DEICTIC_RE.test(rawText) || BILI_PURE_CMD_RE.test(rawText.trim()) || BILI_PURE_DL_RE.test(rawText.trim()))) {
+          ref = picked.ref;
+        }
+        if (!ref) {
+          const why = picked.quotedOther ? '引用的消息不是 B站 视频'
+            : '没有可分析的 B站 视频：先发 B站 链接/卡片，或用明确指代';
+          return send(400, { error: why });
+        }
+        const question = String(body.question || '').trim() || '这个视频讲了什么？';
+        analyzeBilibiliVideo(ev, ref, question).catch((err) => log('error', 'MCP B站分析异常:', err.message));
+        return send(200, { ok: true, note: '视频分析已开始（抽帧+基本信息），结果会发到当前 QQ 对话' });
       }
       if (req.url === '/tool/album_list') {
         if (event.message_type !== 'group') return send(400, { error: '群相册只在群聊里可用' });
@@ -1376,6 +1418,14 @@ const privateBiliRef = new Map();   // 私聊 key -> { url, bvid, title, ts, msg
 
 const BILI_ANALYZE_RE = /(分析|解读|总结|讲(了|的)?(什么|啥)|(说|聊)(了)?(什么|啥)|内容(是)?什么|你怎么看|怎么看|评价|怎么样|值不值|看懂|看明白|看看这个|看一下这个|帮我看)/i;
 const BILI_ANALYZE_EXCLUDE = /(怎么下载|如何下载|能下载吗|下载不了|别下载|不用下载|不要下载|已经下过|下过了)/i;
+// 证据门控（五家评审定稿）：
+//   STRONG = 明确指向某个 B站 视频（B站/BV/「这个视频/刚才的卡片/…」）；
+//   PURE   = 整句纯追问指令（评价一下 / 值不值 / 怎么看…）。
+//   单独的「视频/链接/评价」不算证据 —— 否则「如何评价短视频行业」也会被当成看视频。
+const BILI_DEICTIC_RE = /(?:bv[0-9a-z]{10}|av\d{5,})|(?:(?:这|那|刚才|上面|刚发)[个条段的]?(?:b站)?(?:视频|卡片|链接))/i;
+const BILI_STRONG_RE = /(?:bv[0-9a-z]{10}|av\d{5,})|(?:(?:b站|哔哩|bilibili)[^\s，。！？!?]{0,6}?(?:视频|卡片|链接))|(?:(?:这|那|刚才|上面|刚发)[个条段的]?(?:b站)?(?:视频|卡片|链接))/i;
+const BILI_PURE_CMD_RE = /^\s*(?:这个|这条|这段|它|这个视频|视频)?\s*(?:请|帮我|你)?\s*(?:评价|分析|解读|总结|讲讲|说说|怎么看|怎么样|值不值|值不值得|讲了什么|说了什么|讲了啥|说了啥|内容是什么|看看|看一下|看下|帮我看)\s*(?:一下|下)?\s*(?:这个|这条|这段|它)?\s*[啊呢吧吗?？!！。\s]*$/i;
+const BILI_PURE_DL_RE = /^\s*(?:把)?(?:它|这个|这条|这个视频|视频)?\s*(?:下载|下下来|下一下|弄下来|存下来|保存|保存下来)\s*(?:一下|下来|下)?\s*(?:发我|给我|发给我|传我)?\s*(?:这个|这条|这个视频|视频)?\s*[啊呢吧吗?？!！。\s]*$/i;
 
 function biliPrivateKeyOf(event) {
   return `p:${event.user_id}`;
@@ -1410,6 +1460,13 @@ function rememberPrivateBili(event, url) {
 }
 
 /** 取当前私聊要处理的视频：显式引用的卡片优先，其次 TTL 内唯一候选 */
+/**
+ * 取当前私聊的 B站 候选并标明来源（证据分级）：
+ *   source='quote'  → 引用的消息里有 B站 链接（直接算证据）
+ *   source='recent' → 该私聊 TTL 内登记过 B站 链接（只算弱证据，还需要 strong / pure 才用）
+ *   quotedOther     → 引用了非 B站 消息（禁止回退到旧缓存）
+ * 返回 { ref, source, quotedOther }
+ */
 async function pickPrivateBiliRef(event) {
   const cfg = biliConfig();
   const segs = Array.isArray(event.message) ? event.message : [];
@@ -1419,19 +1476,25 @@ async function pickPrivateBiliRef(event) {
     if (id !== undefined) {
       try {
         const res = await onebot.callApi('get_msg', { message_id: id }, 6000);
-        const text = JSON.stringify(res.data?.message || '');
-        const hit = text.match(/https?:\/\/[^"'\\\s]+/);
-        if (hit) return { url: hit[0], title: '', fromQuoted: true };
-      } catch {}
+        const msg = res.data?.message;
+        let hit = extractBilibiliUrl(msg) || '';      // 数组消息优先
+        if (!hit) {                                    // 小程序卡片里 URL 常带 \/ 转义
+          const text = JSON.stringify(msg || '').replace(/\\+\//g, '/');
+          const m = text.match(BILI_URL_RE);
+          hit = m ? m[0] : '';
+        }
+        if (hit) return { ref: { url: hit, title: '', fromQuoted: true }, source: 'quote', quotedOther: false };
+        return { ref: null, source: null, quotedOther: true };
+      } catch { return { ref: null, source: null, quotedOther: true }; }   // 引用取不到 → 保守，不回退旧缓存
     }
   }
   const ref = privateBiliRef.get(biliPrivateKeyOf(event));
-  if (!ref) return null;
+  if (!ref) return { ref: null, source: null, quotedOther: false };
   if (Date.now() - ref.ts > cfg.privateCacheTtlMs) {
     privateBiliRef.delete(biliPrivateKeyOf(event));
-    return null;
+    return { ref: null, source: null, quotedOther: false };
   }
-  return ref;
+  return { ref, source: 'recent', quotedOther: false };
 }
 
 /** 从视频里按时间均匀抽帧（五家定稿：<2min 4 帧，2~15min 6 帧，>15min 8 帧；避开首尾 5%） */
@@ -1896,6 +1959,27 @@ async function analyzeBilibiliVideo(event, ref, question) {
   }
 }
 
+/**
+ * 私聊 B站 证据门控（纯函数，便于自测）
+ * 返回 'explicit' | 'recent' | 'hint' | 'none'
+ */
+function biliPrivateRoute(raw, url, picked, intent) {
+  const text = String(raw || '');
+  const strong = BILI_STRONG_RE.test(text);
+  const deictic = BILI_DEICTIC_RE.test(text);   // 最近候选只认真指代/BV，不认泛泛的「B站视频」
+  const pure = BILI_PURE_CMD_RE.test(text.trim());
+  const pureDl = BILI_PURE_DL_RE.test(text.trim());
+  const otherUrl = !url && /https?:\/\//i.test(text);
+  const source = url ? 'url' : (picked && picked.source);
+  const explicit = source === 'url' || source === 'quote';
+  if (explicit) return 'explicit';
+  const recentOk = !!(picked && picked.ref) && source === 'recent' && !otherUrl && !picked.quotedOther
+    && (deictic || pure || pureDl);
+  if (recentOk && intent !== 'none') return 'recent';
+  if (intent !== 'none' && strong && !(picked && picked.ref) && !(picked && picked.quotedOther) && !otherUrl) return 'hint';
+  return 'none';
+}
+
 /** 私聊 B站 入口：返回 true 表示已处理（调用方直接 return），false 交回普通对话 */
 async function handlePrivateBili(event, text) {
   const cfg = biliConfig();
@@ -1907,34 +1991,59 @@ async function handlePrivateBili(event, text) {
 
   const raw = String(text || '');
   const url = extractBilibiliUrl(event.message) || (raw.match(BILI_URL_RE) || [])[0] || '';
-  if (url) rememberPrivateBili(event, url);
   const intent = classifyPrivateBiliIntent(raw);
-  if (intent === 'none') {
-    // 只说"分析一下"、链接在上一条：也要能命中
-    if (BILI_ANALYZE_RE.test(raw) && !BILI_ANALYZE_EXCLUDE.test(raw)) {
-      const ref = await pickPrivateBiliRef(event);
-      if (ref) { await analyzeBilibiliVideo(event, ref, raw); return true; }
+  const strong = BILI_STRONG_RE.test(raw);
+  const pure = BILI_PURE_CMD_RE.test(raw.trim());
+  const pureDl = BILI_PURE_DL_RE.test(raw.trim());
+
+  // 没链接、也不是 analyze/download 意图、又没有强指代/纯指令 → 不是 B站 的事，直接交回普通对话
+  // （省掉 pickPrivateBiliRef 的 get_msg 网络调用：以前每条私聊都会查一次引用）
+  if (!url && intent === 'none' && !strong && !pure && !pureDl) return false;
+
+  if (url) rememberPrivateBili(event, url);
+  const picked = await pickPrivateBiliRef(event);
+  const source = url ? 'url' : (picked && picked.source);
+  const ref = url ? { url } : (picked && picked.ref);
+  const decision = biliPrivateRoute(raw, url, picked, intent);
+
+  // 显式来源：裸链接 / 引用 B站 卡片
+  if (decision === 'explicit') {
+    if (intent === 'none') {
+      if (source === 'url') {
+        // 裸链接：只登记候选，等下一步指令
+        log('info', `私聊 B站已登记候选（等你说「下载」或「分析」）: ${url}`);
+        return true;
+      }
+      return false;   // 引用 B站 卡片但没说要看 → 交回普通对话，别吞
     }
-    // 裸链接：只在白名单私聊里"登记完就走"，避免落入群聊逻辑打一条误导性的
-    // "不在响应群范围（私聊xxx），忽略"——那条日志会让人以为功能没生效。
-    if (url) {
-      log('info', `私聊 B站已登记候选（等你说「下载」或「分析」）: ${url}`);
+    if (intent === 'download') {
+      const started = triggerBiliDownload(event, ref.url, 'private-ask');
+      if (!started) onebot.sendPrivateMsg(event.user_id, '🐋 这个视频刚处理过（或正在下载），稍等一会儿再说。');
       return true;
     }
-    return false;
-  }
-  const ref = url ? { url } : await pickPrivateBiliRef(event);
-  if (!ref) {
-    if (intent !== 'none') onebot.sendPrivateMsg(event.user_id, '🐋 没找到最近的 B站 视频，把链接或卡片再发一次？');
+    await analyzeBilibiliVideo(event, ref, raw);
     return true;
   }
-  if (intent === 'download') {
-    const started = triggerBiliDownload(event, ref.url, 'private-ask');
-    if (!started) onebot.sendPrivateMsg(event.user_id, '🐋 这个视频刚处理过（或正在下载），稍等一会儿再说。');
+
+  // 弱证据（最近登记）：只有「强指代」或「整句纯指令 / 纯下载指令」才用
+  if (decision === 'recent' && ref) {
+    if (intent === 'download') {
+      const started = triggerBiliDownload(event, ref.url, 'private-ask');
+      if (!started) onebot.sendPrivateMsg(event.user_id, '🐋 这个视频刚处理过（或正在下载），稍等一会儿再说。');
+      return true;
+    }
+    await analyzeBilibiliVideo(event, ref, raw);
     return true;
   }
-  await analyzeBilibiliVideo(event, ref, raw);
-  return true;
+
+  // 明确要处理 B站 视频但确实没有来源 → 才提示补链接
+  if (decision === 'hint') {
+    onebot.sendPrivateMsg(event.user_id, '🐋 没找到最近的 B站 视频，把链接或卡片再发一次？');
+    return true;
+  }
+
+  // 其余一律交回普通对话（不再吞消息）
+  return false;
 }
 
 // 处理 B站链接/小程序卡片：下载并回发视频
@@ -5053,7 +5162,8 @@ if (process.env.BRIDGE_SELFTEST || process.env.BRIDGE_E2E) {
     pickUsage, recordContextUsage, isVideoQuotaDenied, isBiliDownloadIntent, biliPending, triggerBiliDownload, replyDelayRange,
     isImageGenerationIntent, isVideoGenerationIntent, classifyMediaIntent, mentionsReferencedImage, hasFreshContextImage,
     sanitizeForSpeech,
-    BILI_URL_RE, resolveBiliUrl, extractBilibiliUrl,
+    BILI_URL_RE, resolveBiliUrl, extractBilibiliUrl, classifyPrivateBiliIntent, biliPrivateRoute,
+    BILI_STRONG_RE, BILI_PURE_CMD_RE, BILI_PURE_DL_RE,
     contextGen, groupRecent, config,
     getLastToolEvent: () => lastToolEvent,
   };

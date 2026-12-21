@@ -49,7 +49,7 @@ QQ 消息 → NapCat(OneBot ws) → bridge.mjs
 
 ---
 
-## 3. MCP 工具（6 个）
+## 3. MCP 工具（7 个）
 
 | 工具 | 参数 | 说明 |
 |---|---|---|
@@ -59,6 +59,7 @@ QQ 消息 → NapCat(OneBot ws) → bridge.mjs
 | `mcp__qq__group_album_list` | — | 列出当前群相册（album_id / 名称 / 张数） |
 | `mcp__qq__group_album_media` | `album_id`, `random?`, `limit?` | 列出相册照片；`random: true` 时由桥接分页拉全相册再随机抽一张 |
 | `mcp__qq__recent_messages` | `limit?` | 读当前群最近消息 |
+| `mcp__qq__bili_analyze` | `url?`, `question?` | 分析 B站 视频（仅私聊 + 白名单；来源必须来自当前消息/引用/最近候选，模型不能自己造 URL） |
 
 ### 3.1 桥接侧 HTTP 工具服务（127.0.0.1:3082）
 
@@ -94,6 +95,18 @@ QQ 消息 → NapCat(OneBot ws) → bridge.mjs
 ```
 
 系统提示（`personaSuffix`）明确写：**凡是"第2张/上面那张/他的图/按某人提示词"这类指代，先调 `current_context` 拿真实素材，别猜**；并禁止自己写 bash 连 OneBot/NapCat API。
+
+### 3.2.1 私聊 B站 证据门控（2026-12-22）
+
+「如何评价现在汽油价格」曾被 `BILI_ANALYZE_RE` 的「评价」误当成 B站 视频分析。修复：
+
+- 不缩正则；执行前加「证据门控」`biliPrivateRoute(raw,url,picked,intent)`：
+  - `explicit`：本条 B站 链接 / 引用 B站 卡片 → 直接处理
+  - `recent`：最近 10 分钟登记的候选 — 只有**强指代**（BV/av、「这个视频/刚才的卡片」…）或**整句纯指令**（`评价一下`、`这个值不值`、`怎么看`、`下载发我`…）才用
+  - `hint`：明确要处理 B站 视频却没有来源 → 才提示「没找到最近的 B站 视频」
+  - 其余 → `none`，交回普通对话（不再吞消息）
+- 引用非 B站 消息 / 带其他站链接 → 不回退旧缓存；get_msg 失败保守按 `quotedOther`
+- `/tool/bili_analyze` 同门控（仅私聊 + 白名单；url 须在当前消息/引用/指代候选里）
 
 ### 3.3 规则让路
 

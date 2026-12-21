@@ -74,6 +74,21 @@ server.registerTool('current_context', {
   return { content: [{ type: 'text', text: JSON.stringify(r.context, null, 1) }] }
 })
 
+server.registerTool('bili_analyze', {
+  title: '分析 B站 视频',
+  description: '分析一个 B站 视频（抽帧+基本信息），把结论发到当前 QQ 私聊。仅当用户明确要你看某个 B站 视频时用；没给 URL 时用当前私聊最近的一个 B站 候选（可用 current_context 的 bili_recent 确认）。不要拿它去分析普通文字或价格问题。',
+  inputSchema: {
+    url: z.string().optional().describe('可选：B站链接或 BV 号（不给就用最近登记的候选）'),
+    question: z.string().optional().describe('可选：想问的问题，默认「这个视频讲了什么？」'),
+  },
+}, async ({ url, question }) => {
+  const body = {}
+  if (url) body.url = url
+  if (question) body.question = question
+  const r = await callTool('/tool/bili_analyze', body)
+  return { content: [{ type: 'text', text: r.ok ? (r.note || '已开始分析') : ('失败：' + (r.error || '未知错误')) }] }
+})
+
 server.registerTool('group_album_list', {
   title: '列出群相册',
   description: '列出当前 QQ 群的相册（album_id、名称、图片数）。用户提到"群相册/相册里的照片"时先调用它。',

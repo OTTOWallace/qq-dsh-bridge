@@ -81,5 +81,56 @@ ok(!t.isBiliDownloadIntent('发我一份').ok, '裸弱意向（无视频/指代�
 const [dmin, dmax] = t.replyDelayRange()
 ok(dmin === 600 && dmax === 2000, `拟人化延迟区间 = [${dmin}, ${dmax}]`)
 
+// ---- 私聊 B站 证据门控（五家评审：误触发「评价汽油价格」→ 找 B站视频）----
+const pNone = { ref: null, source: null, quotedOther: false }
+const pRecent = { ref: { url: 'https://b23.tv/x' }, source: 'recent', quotedOther: false }
+const pQuote = { ref: { url: 'https://b23.tv/x', fromQuoted: true }, source: 'quote', quotedOther: false }
+const pQuoteOther = { ref: null, source: null, quotedOther: true }
+const route = (raw, url, picked, intent) => t.biliPrivateRoute(raw, url, picked, intent)
+
+ok(route('如何评价现在汽油价格', '', pNone, 'analyze') === 'none', '汽油价格 → 普通对话（不提示、不吞）')
+ok(route('如何评价现在手机价格', '', pRecent, 'analyze') === 'none', '有 pending 时问手机价格 → 普通对话')
+ok(route('评价一下', '', pRecent, 'analyze') === 'recent', '卡片后「评价一下」→ 用最近候选分析')
+ok(route('这个值不值', '', pRecent, 'analyze') === 'recent', '卡片后「这个值不值」→ 分析')
+ok(route('怎么看', '', pQuote, 'analyze') === 'explicit', '引用 B站 卡片 +「怎么看」→ 分析')
+ok(route('分析一下', '', pQuoteOther, 'analyze') === 'none', '引用普通文字 +「分析一下」→ 普通对话')
+ok(route('评价这个视频', '', pNone, 'analyze') === 'hint', '无来源「评价这个视频」→ 提示没找到')
+ok(route('怎么评价', 'https://b23.tv/x', pNone, 'analyze') === 'explicit', '裸链接 +「怎么评价」→ 分析')
+ok(route('下载发我', '', pRecent, 'download') === 'recent', '卡片后「下载发我」→ 下载')
+ok(route('发我份模板', '', pNone, 'none') === 'none', '「发我份模板」→ 普通对话')
+ok(route('评价这个视频 https://example.com', '', pNone, 'analyze') === 'none', '带外站链接：「评价这个视频」不提示 B站')
+ok(route('下载发我', '', pQuote, 'download') === 'explicit', '引用 B站 卡片 +「下载发我」→ 下载')
+ok(route('评价一下', '', pRecent, 'none') === 'none', 'intent=none 时不用最近候选')
+
+// classify 与门控的实际组合（intent 不手写）
+const cases = [
+  ['如何评价现在汽油价格', 'none', 'analyze'],
+  ['评价一下', 'recent', 'analyze'],
+  ['这个值不值', 'recent', 'analyze'],
+  ['下载发我', 'recent', 'download'],
+  ['发我份模板', 'none', 'none'],
+  ['评价这个视频', 'hint', 'analyze'],
+]
+for (const [text, wantRoute, wantIntent] of cases) {
+  const intent = t.classifyPrivateBiliIntent(text)
+  const picked = wantRoute === 'none' ? pNone : (text === '评价这个视频' ? pNone : pRecent)
+  const got = route(text, '', picked, intent)
+  ok(got === wantRoute, `门控+分类：「${text}」 intent=${intent}（期望${wantIntent}）→ route=${got}（期望${wantRoute}）`)
+}
+
+ok(route('这个值不值得买', '', pRecent, 'analyze') === 'none', 'PURE 不放行「这个值不值得买」')
+ok(route('如何评价B站视频审核', '', pRecent, 'analyze') === 'none', '泛泛「B站视频审核」不用最近候选（需真指代）')
+
+// 正则细节
+ok(t.BILI_PURE_CMD_RE.test('这个值不值'), 'PURE：这个值不值')
+ok(t.BILI_PURE_CMD_RE.test('评价一下'), 'PURE：评价一下')
+ok(t.BILI_PURE_CMD_RE.test('你怎么看'), 'PURE：你怎么看')
+ok(!t.BILI_PURE_CMD_RE.test('如何评价现在汽油价格'), 'PURE：不误中「如何评价…」')
+ok(t.BILI_PURE_DL_RE.test('下载发我'), 'PURE_DL：下载发我')
+ok(!t.BILI_PURE_DL_RE.test('发我份模板'), 'PURE_DL：不误中「发我份模板」')
+ok(t.BILI_STRONG_RE.test('评价这个视频'), 'STRONG：这个视频')
+ok(!t.BILI_STRONG_RE.test('如何评价B站股价'), 'STRONG：不误中「B站股价」')
+ok(t.BILI_STRONG_RE.test('B站视频'), 'STRONG：B站视频')
+
 console.log(failed === 0 ? '\n全部通过（B站意图窗口）' : `\n失败 ${failed} 项`)
 process.exitCode = failed === 0 ? 0 : 1
