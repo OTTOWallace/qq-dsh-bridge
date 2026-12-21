@@ -25,8 +25,20 @@ const norm = (x) => {
 const KINDS = ['no_media', 'image', 'video']
 const n = Number((process.argv.find((a) => a.startsWith('--n=')) || '--n=15').slice(4))
 
-const okRecs = recs.filter((r) => r.parse_ok !== false)
-const failed = recs.length - okRecs.length
+// v2 之后才有 v / parse_ok 字段；v1 记录只在没有 v2 时参与（兼容旧文件）
+const v2 = recs.filter((r) => r.v === 2)
+const pool = v2.length ? v2 : recs
+const okRaw = pool.filter((r) => r.parse_ok !== false)
+// 按 msg_id 去重（保留最后一条；没有 msg_id 的 v1 记录不动）
+const seen = new Map(); const okRecs = []
+for (const r of okRaw) {
+  if (r.msg_id) seen.set(String(r.msg_id), r); else okRecs.push(r)
+}
+for (const r of seen.values()) okRecs.push(r)
+const failedRecs = pool.filter((r) => r.parse_ok === false)
+const failed = failedRecs.length
+const errTypes = {}
+for (const r of failedRecs) { const k = r.error_type || 'unknown'; errTypes[k] = (errTypes[k] || 0) + 1 }
 const ruleOf = (r) => (r.rule === 'image' || r.rule === 'video' ? r.rule : 'no_media')
 const llmOf = (r) => norm(r.llm ?? r.llm_action ?? r.llm_raw ?? '')
 const agree = (r) => ruleOf(r) === llmOf(r)
@@ -43,7 +55,9 @@ const missed = valid.filter((r) => ruleOf(r) === 'no_media' && llmOf(r) !== 'no_
 const falsePos = valid.filter((r) => ruleOf(r) !== 'no_media' && llmOf(r) === 'no_media')
 const cross = valid.filter((r) => ruleOf(r) !== 'no_media' && llmOf(r) !== 'no_media' && ruleOf(r) !== llmOf(r))
 
-console.log(`记录 ${recs.length} 条（${files.length} 个文件）| 解析失败 ${failed}`)
+console.log(`记录 ${pool.length} 条（${files.length} 个文件；v2 ${v2.length} / v1 ${recs.length - v2.length}）| 解析失败 ${failed}`)
+if (failed) console.log('失败类型:', JSON.stringify(errTypes))
+if (okRecs.length !== okRaw.length) console.log(`msg_id 去重: ${okRaw.length} → ${okRecs.length}`)
 console.log(`有效样本（至少一方判媒体）: ${valid.length} / ${okRecs.length}（${okRecs.length ? (valid.length / okRecs.length * 100).toFixed(1) : 0}%）`)
 console.log(`  双方一致: ${agreeValid}（${valid.length ? (agreeValid / valid.length * 100).toFixed(1) : 0}%）`)
 console.log(`总体一致（参考，会被闲聊稀释）: ${agreeAll} / ${okRecs.length}（${okRecs.length ? (agreeAll / okRecs.length * 100).toFixed(1) : 0}%）`)
@@ -54,7 +68,8 @@ console.log(`\n候选漏判（规则=no_media → LLM=媒体）: ${missed.length
 console.log(`候选误判（规则=媒体 → LLM=no_media）: ${falsePos.length}`)
 console.log(`媒体间互错（image↔video）: ${cross.length}`)
 
-const lats = okRecs.map((r) => r.latency_ms).filter((x) => typeof x === 'number').sort((a, b) => a - b)
+// 延迟：成功样本 + 失败样本都算（失败按 5000ms 计，避免 p95 被截断）
+const lats = pool.map((r) => (typeof r.latency_ms === 'number' ? r.latency_ms : (r.parse_ok === false ? 5000 : null))).filter((x) => x !== null).sort((a, b) => a - b)
 if (lats.length) console.log(`延迟: p50=${lats[Math.floor(lats.length * 0.5)]}ms  p95=${lats[Math.floor(lats.length * 0.95)]}ms`)
 
 const byDate = {}

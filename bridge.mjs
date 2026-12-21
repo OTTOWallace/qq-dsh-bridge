@@ -21,7 +21,7 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { existsSync, readFileSync, writeFileSync, appendFileSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync, statSync, mkdirSync, readdirSync, chmodSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, appendFileSync, renameSync, unlinkSync, openSync, writeSync, fsyncSync, closeSync, statSync, mkdirSync, readdirSync, chmodSync, chownSync } from 'node:fs';
 import fsp from 'node:fs/promises';
 import readline from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -1104,8 +1104,10 @@ async function shadowClassify(text) {
         { role: 'user', content: String(text).slice(0, 2000) },
       ],
       response_format: { type: 'json_object' },
+      // [2026-12-21] deepseek-flash 默认开思考，reasoning_tokens 会把 max_tokens 吃满 → content 为空（7/7 解析失败根因）
+      thinking: { type: 'disabled' },
       temperature: 0,
-      max_tokens: 200,
+      max_tokens: 400,
     }),
     signal: AbortSignal.timeout(5000),
   });
@@ -1204,7 +1206,9 @@ function startToolServer() {
   if (!token) token = crypto.randomBytes(24).toString('hex');
   try {
     mkdirSync('/opt/qq-bridge-mcp', { recursive: true });
-    writeFileSync(tokenPath, token, { mode: 0o644 });
+    // [2026-12-21] token 权限收口：只给 root 与 qqagent 读（之前 644 全局可读）；文件重建时也保持 640
+    writeFileSync(tokenPath, token, { mode: 0o640 });
+    try { chownSync(tokenPath, 0, 983); } catch {}   // 0=root, 983=qqagent 组（qqagent 的 MCP 进程要读）
   } catch (err) {
     log('warn', '写 MCP 工具 token 失败（工具不可用）:', err.message);
     return;
@@ -2095,6 +2099,12 @@ function classifyMediaIntent(text) {
   if ((/[?？]\s*$/.test(t) || /(吗|么)[。!！]?\s*$/.test(t) || /吧[。!！]?\s*$/.test(t)) && !polite) {
     return { kind: 'none', why: 'question' };
   }
+  // [2026-12-21] 文字/文案类交付物不是图/视频：「给我生成一段120万字的检讨」曾被量词规则（一段）判成 image。
+  // 只有没出现任何图片/视频信号词时才排除，避免把「生成一张写检讨的图」误杀。
+  if (/(?:写|生成|来|做|整|弄|起草)[^。！？!?\n]{0,12}(?:检讨|文章|作文|小说|文案|报告|总结|邮件|论文|诗|歌词|剧本|演讲|方案|计划|代码|段子|台词|对联|祝福语|朋友圈|检讨书)/.test(t) && !hasI0 && !hasV0) {
+    return { kind: 'none', why: 'text-deliverable' };
+  }
+  if (/\d+\s*万字/.test(t) && !hasI0 && !hasV0) return { kind: 'none', why: 'text-length' };
 
   // 3) 关键词（显式模式词）
   if (/文生视频|图生视频|\bi2v\b|\bt2v\b/.test(t)) return { kind: 'video', why: 'keyword-v2v' };
@@ -3859,31 +3869,39 @@ class SessionManager {
     st.showReasoning = showReasoning;
     st.ctxBase = ctxBase || st.ctxBase;
     st.event = event || st.event;
-    st.queue.push({ contentBlocks, reply });
+    st.queue.push({ contentBlocks, reply, event });
     this._drain(sessionId);
   }
 
   _drain(sessionId) {
     const st = this.sessions.get(sessionId);
-    if (!st || st.running || st.queue.length === 0) return;
-    if (st.abandoned) {
-      const age = Date.now() - (st.abandonedAt || 0);
-      if (age > 120000) {
-        // DSH 若崩溃/被重启，永远不会补发 idle；超过 2 分钟就强制解除，保证会话能继续用
-        log('warn', `会话 ${sessionId} 遗弃标记 ${Math.round(age / 1000)}s 未收到 idle，强制解除`);
-        st.abandoned = false;
-        st.abandonedAt = 0;
-      } else {
-        // 上一轮被本地判定超时但 DSH 还在跑：1s 后再看，避免同一 session 并发 prompt 触发写锁。
-        // 定时器要去重，否则每次 _drain 都会新开一条重试链。
-        if (!st.retryTimer) {
-          st.retryTimer = setTimeout(() => { st.retryTimer = null; this._drain(sessionId); }, 1000);
-          if (st.retryTimer.unref) st.retryTimer.unref();
-        }
-        return;
+    if (!st) return;
+    // [2026-12-21 并发修复·补] 全局清扫超时的 abandoned：原逻辑只在「本会话还有排队消息」时才会跑到，
+    // 队列空时永不触发；全局串行后会让其它会话被一个 120s 都不清的 abandoned 永久卡死（跨会话死锁）。
+    // DSH 若崩溃/被重启，永远不会补发 idle；超过 2 分钟就强制解除。
+    const nowAb = Date.now();
+    for (const [sid, s] of this.sessions.entries()) {
+      if (s.abandoned && nowAb - (s.abandonedAt || 0) > 120000) {
+        log('warn', `会话 ${sid} 遗弃标记 ${Math.round((nowAb - (s.abandonedAt || 0)) / 1000)}s 未收到 idle，强制解除`);
+        s.abandoned = false;
+        s.abandonedAt = 0;
+        if (s.retryTimer) { clearTimeout(s.retryTimer); s.retryTimer = null; }
       }
     }
-    if (this.activeTurns >= config.session.maxConcurrentTurns) {
+    if (st.running || st.queue.length === 0) return;
+    if (st.abandoned) {
+      // 上一轮被本地判定超时但 DSH 还在跑：1s 后再看，避免同一 session 并发 prompt 触发写锁。
+      // 定时器要去重，否则每次 _drain 都会新开一条重试链。
+      if (!st.retryTimer) {
+        st.retryTimer = setTimeout(() => { st.retryTimer = null; this._drain(sessionId); }, 1000);
+        if (st.retryTimer.unref) st.retryTimer.unref();
+      }
+      return;
+    }
+    // [2026-12-21 并发修复] MCP 工具依赖单一 lastToolEvent，桥接必须全局串行（无论配置写几，上限锁 1）；
+    // 同时，任何「本地已判超时但 DSH 仍在跑」的轮次（abandoned）也要先等它 idle，避免它继续调 MCP 工具串上下文。
+    const pendingAbandoned = [...this.sessions.values()].some((s) => s !== st && s.abandoned);
+    if (pendingAbandoned || this.activeTurns >= 1) {
       // 每会话只保留一个"等容量"定时器，否则每条入站消息都会新建一条 1s 定时器链
       if (!st.drainTimer) {
         st.drainTimer = setTimeout(() => { st.drainTimer = null; this._drain(sessionId); }, 1000);
@@ -3899,6 +3917,9 @@ class SessionManager {
     st.lastError = null;
     st.reply = item.reply;
     this.activeTurns++;
+    // [2026-12-21 并发修复] MCP 工具桥（/tool/*）没有会话标识，只能读全局 lastToolEvent。
+    // 上下文必须在「这一轮真正开始」时绑定，不能用入队时的最新消息——否则排队中的下一条会顶掉正在跑的轮次。
+    lastToolEvent = item.event || st.event || lastToolEvent;
 
     log('info', `[${st.dsh.label}] 开始处理 ${sessionId}: "${contentBlocksPreview(item.contentBlocks)}"`);
 
@@ -4079,12 +4100,16 @@ class SessionManager {
     st.texts = [];
     st.reasonings = [];
     this.activeTurns = Math.max(0, this.activeTurns - 1);
+    if (this.activeTurns === 0) lastToolEvent = null; // [2026-12-21 并发修复] 没有在跑的轮次时清空上下文，fail-closed
 
     if (st.reply && !opts.silent) this._sendReply(st.reply, finalText);
     else if (st.reply && opts.silent) log('info', `会话 ${sessionId} 静默收尾（不回消息，队列已有后续）`);
     st.reply = null;
 
-    setImmediate(() => this._drain(sessionId));
+    // [2026-12-21 并发修复·补] 主动唤醒所有排队会话（原来只唤醒自己，别的会话要等各自 1s 的 drainTimer）
+    setImmediate(() => {
+      for (const sid of [...this.sessions.keys()]) this._drain(sid);
+    });
   }
 
   _sendReply(reply, text) {
@@ -4965,7 +4990,7 @@ async function handleMessage(event) {
     return;
   }
 
-  lastToolEvent = event;   // MCP 工具调用时的 QQ 上下文（最近一条进入 agent 的消息）
+  // [2026-12-21 并发修复] lastToolEvent 改在 _drain 里「这一轮真正开始」时绑定，这里不再按入队顺序覆盖
   sessions.enqueue(sessionId, blocks, reply, dsh, showReasoning, ctxBase, event);
 }
 
@@ -5030,12 +5055,14 @@ if (process.env.BRIDGE_SELFTEST || process.env.BRIDGE_E2E) {
     sanitizeForSpeech,
     BILI_URL_RE, resolveBiliUrl, extractBilibiliUrl,
     contextGen, groupRecent, config,
+    getLastToolEvent: () => lastToolEvent,
   };
   const script = process.env.BRIDGE_SELFTEST === 'reset' ? 'reset-selftest.mjs'
     : process.env.BRIDGE_SELFTEST === 'guard' ? 'guard-selftest.mjs'
     : process.env.BRIDGE_SELFTEST === 'bili' ? 'bili-selftest.mjs'
     : process.env.BRIDGE_SELFTEST === 'media' ? 'media-selftest.mjs'
     : process.env.BRIDGE_SELFTEST === 'corpus' ? 'corpus-selftest.mjs'
+    : process.env.BRIDGE_SELFTEST === 'serial' ? 'serial-selftest.mjs'
     : process.env.BRIDGE_E2E === 'fight' ? 'verify-e2e-fight.mjs'
     : process.env.BRIDGE_E2E ? 'verify-e2e.mjs' : 'selftest.mjs';
   await import(pathToFileURL(path.join(__dirname, script)).href);

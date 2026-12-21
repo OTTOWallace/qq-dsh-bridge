@@ -114,7 +114,6 @@ Drop-in：`/etc/systemd/system/qq-dsh-bridge.service.d/memory.conf` → `DSH_SDK
 | 应用 | 与本仓库关系 | 位置 |
 | --- | --- | --- |
 | `dsh-qq-panel` | **单向依赖**本仓库：读 `config.json`、`systemctl restart`、`journalctl` | [`OTTOWallace/dsh-qq-panel`](https://github.com/OTTOWallace/dsh-qq-panel) → `/root/plugins/dsh-qq-panel` |
-| `dsh-memewiki` | 梗百科，QQ 侧使用 | sdk profile 依赖（github:thawline/dsh-memewiki） |
 | `dsh-usage-board` | Web 侧用量看板 | `/root/plugins/dsh-usage-board` |
 | `dsh-whale-widget` / `dsh-authless` / `dsh-purge-community` | Web 侧 UI 与运维插件 | npm / 本地 tgz |
 

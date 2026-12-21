@@ -32,6 +32,10 @@ cd "$BR" && BRIDGE_SELFTEST=corpus timeout 90 node bridge.mjs 2>&1 | grep -E "^�
 cd "$BR" && BRIDGE_SELFTEST=reset timeout 120 node bridge.mjs 2>&1 | grep -E "✗|通过 [0-9]+ 项|全部通过|失败" | tail -2 || fail=1
 
 line
+echo "【2.9/5】串行化 / 上下文绑定自测（2026-12-21 并发修复）"
+cd "$BR" && BRIDGE_SELFTEST=serial timeout 60 node bridge.mjs 2>&1 | grep -E "^✗|全部通过|失败" || fail=1
+
+line
 echo "【3/5】面板服务端自测"
 timeout 180 node /root/plugins/dsh-qq-panel/panel-selftest.mjs 2>&1 | grep -E "^✗|全部通过|失败" || fail=1
 
