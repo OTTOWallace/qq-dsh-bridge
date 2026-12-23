@@ -48,6 +48,14 @@ if [ -f /root/qq-dsh-bridge/.onebot-down ]; then
     NC_UNIT=$(systemctl list-units 'nc_*' --no-pager -o name 2>/dev/null | head -1)
     BRIDGE_ST=$(systemctl is-active qq-dsh-bridge 2>/dev/null || echo unknown)
     NC_ST=$(systemctl is-active "${NC_UNIT:-none}" 2>/dev/null || echo unknown)
+    # 若此时有新鲜二维码（NapCat 正在等扫码）→ 附到同一封掉线告警邮件里
+    QR_PATH=""
+    QR_URL=""
+    NC_QR="/root/Napcat/opt/QQ/resources/app/app_launcher/napcat/cache/qrcode.png"
+    if [ -f "$NC_QR" ] && [ $(( $(date +%s) - $(stat -c %Y "$NC_QR" 2>/dev/null || echo 0) )) -le 300 ]; then
+      QR_PATH="$NC_QR"
+      QR_URL=$(grep -a "二维码解码URL" "${NC_LOG:-/dev/null}" 2>/dev/null | tail -1 | sed 's/.*二维码解码URL: //' | tr -d '\r')
+    fi
     /root/qq-dsh-bridge/notify.sh "QQ 机器人掉线 $((since / 60)) 分钟" \
       "OneBot(3001) 已持续不可达约 $((since / 60)) 分钟。
 
@@ -62,7 +70,7 @@ NapCat 最近一条登录相关日志：
 ${LAST_LOGIN:-（无）}
 
 处理：手机 QQ 确认账号状态 → 若被冻结先解冻 → systemctl restart \${NC_UNIT:-<nc服务>} 拿新二维码扫码。
-登录后桥接会在数秒内自动重连，.onebot-down 会被自动清除。" || true
+登录后桥接会在数秒内自动重连，.onebot-down 会被自动清除。${QR_PATH:+（已附最新登录二维码，见邮件 HTML / 图片）}" "$QR_PATH" "$QR_URL" || true
   fi
 fi
 

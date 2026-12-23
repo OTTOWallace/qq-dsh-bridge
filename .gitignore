@@ -27,3 +27,6 @@ node_modules/
 
 # 影子路由日志（含聊天原文与 QQ 号，绝不入库）
 shadow-router*.jsonl
+# 二维码推送运行时状态
+.qr-push-state
+.qr-push-count
