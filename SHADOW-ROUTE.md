@@ -181,6 +181,21 @@ node shadow-stats.mjs --n=50
 - 五家评审结论：**不能全面替换**（样本不足），可做「LLM 否决规则」窄范围灰度（confidence ≥0.8~0.85），
   /画图、配额、30 秒上限等硬规则不动。
 
+
+### 4.6 否决式复核（Veto Review，2026-12-31）
+
+落地第一步（五家评审：只做「否决」方向、先只开生图）：
+
+- 自然语言生图规则命中后（`/画图` 显式指令在更前面，不受影响）→ 调 `deepseek-flash` 复核：
+  边界包裹、**超时 4s、不重试**
+- LLM 判 `no_media` 且 confidence **≥ 0.85** → 否决规则、交回普通对话（不生成）
+- 其余 → 照旧走生图；**失败 / 超时 / 非法返回 → 按规则原判（不否决）**
+- **带图（hasImage）或引用（hasReply）的消息跳过复核**（防图生图/引用场景被误杀）
+- video 规则暂不否决；/画图、配额、30s 上限、权限不动
+- 记录 `shadow-veto-YYYYMMDD.jsonl`（600、gitignore）；
+  开关 `VETO_ENABLED=0`、阈值 `VETO_THRESHOLD`（默认 0.85）
+- 自测：`BRIDGE_SELFTEST=veto node bridge.mjs`（4 例：检讨/猫图/AI 低质图/回执；另有 video 跳过）
+
 ---
 
 ## 5. 五家评审（本次 git 版本）与已修项
