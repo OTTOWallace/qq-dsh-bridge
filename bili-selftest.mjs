@@ -32,6 +32,8 @@ const positives = [
 ]
 // ---- 负样本：不该触发 ----
 const negatives = [
+  '把这个gif转成视频',
+  '把这张图片转成文件',
   '这个视频不错',
   '笑死',
   'mark',
