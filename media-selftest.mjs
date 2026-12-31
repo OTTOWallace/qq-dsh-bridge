@@ -107,5 +107,16 @@ for (const [text, want] of animCases) {
   ok(got.kind === want, `动画歧义：「${text}」→ ${got.kind}（want ${want}, why=${got.why}）`)
 }
 
+// ---- gif/动图 指代（2026-12-31 事故：「把这个gif图转成视频」→ 之前没被当指代 → 来源=none → 生成无关视频）
+const refCases = [
+  ['把这个gif图转成视频', true],
+  ['把动图转成视频', true],
+  ['把这张图转成视频', true],
+  ['这个gif怎么不动了', true],
+  ['生成一个gif', false],
+  ['画一个gif风格的图', false],
+]
+for (const [txt, want] of refCases) ok(t.mentionsReferencedImage(txt) === want, `gif指代：「${txt}」→ ${want}`)
+
 console.log(failed === 0 ? '\n全部通过（生图/视频意图）' : `\n失败 ${failed} 项`)
 process.exitCode = failed === 0 ? 0 : 1

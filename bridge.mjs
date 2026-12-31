@@ -729,6 +729,26 @@ function runFfmpegPipeInner(args, inputBuf, timeoutMs = 10000) {
   });
 }
 
+// 把 GIF data URI 转成首帧 PNG：Wan 视频参考图不接受 gif，只取第一帧（2026-12-31）
+async function gifToPngDataUri(dataUri) {
+  const m = /^data:image\/gif;base64,(.*)$/is.exec(dataUri);
+  if (!m) return dataUri;
+  try {
+    const buf = Buffer.from(m[1], 'base64');
+    const out = await runFfmpegPipe([
+      '-hide_banner', '-loglevel', 'error',
+      '-f', 'gif', '-i', 'pipe:0',
+      '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'png', 'pipe:1',
+    ], buf);
+    if (!out || !out.length) return dataUri;
+    log('info', `GIF → 首帧 PNG（${Math.round(buf.length / 1024)}KB → ${Math.round(out.length / 1024)}KB）`);
+    return 'data:image/png;base64,' + out.toString('base64');
+  } catch (err) {
+    log('warn', 'GIF 转首帧失败，原样使用:', err.message);
+    return dataUri;
+  }
+}
+
 async function shrinkImageBuf(buf, mimeType) {
   const cfg = config.imageGen?.shrink || {};
   const maxBytes = Number(cfg.maxBytes) || 0;
@@ -2854,6 +2874,10 @@ function mentionsReferencedImage(text) {
   if (!text) return false;
   // 直接指代某张图（含"上面的图/楼上的图/刚发的图"这类群里指点上下文图片的说法）
   if (/(这张图|这个图|那张图|那个图|该图|此图|上图|下图|如图|附图|原图|底图|参考图|这张照片|这个照片|刚才(?:的|那)?(?:张)?图|上面的图|上面那张|上面这张|上面的照片|楼上的图|楼上那张|前面的图|前面那张|刚发的图|刚发那张|刚才发的图|群里那张|群里发的图)/.test(text)) return true;
+  // gif/动图 指代（2026-12-31 事故：「把这个gif图转成视频」→ 之前没被认作指代 → 来源=none → Wan 乱生成）
+  // 只认「这个/那张 gif/动图」或「gif/动图 …转成/做成/变成…视频」，不把「生成一个gif」当指代
+  if (/(?:[这那]|该|此)(?:个|张|段)?\s*(?:gif|动图|动态图|表情包)/i.test(text)) return true;
+  if (/(?:gif|动图|动态图|表情包)[^。！？；;\n]{0,6}(?:转成|转|做成|变成|改成)[^。！？；;\n]{0,4}视频/i.test(text)) return true;
   // "照着/参照/基于…+ 图/照片/这张"（不把"参照某风格""模仿某画风"当成指代）
   return /(照着|参照|仿照|模仿|基于|根据|按)[^。！？；;\n]{0,6}(?:图|照片|这张|那张|这个|它)/.test(text);
 }
@@ -3541,7 +3565,7 @@ async function handleVideoRequest(event, text, isAdminUser, rawRequest = '', opt
     sel = await selectReferenceImages(event, text, { limit: refLimit, ttlMs: ctxTtlMs, batchMs: ctxBatchMs });
   }
   // 提到"图"却没有可用素材：不要硬拍（以前会当纯文生视频，生成一堆和素材无关的画面）
-  if (sel.source === 'none' && /图\s*[一二两三四五六七八九十0-9]|第\s*[一二两三四五六七八九十0-9]\s*[张幅个帧]|这张图|那张图|上面的图|楼上的图|刚发的图/.test(text)) {
+  if (sel.source === 'none' && (mentionsReferencedImage(text) || /图\s*[一二两三四五六七八九十0-9]|第\s*[一二两三四五六七八九十0-9]\s*[张幅个帧]|上面的图|楼上的图|刚发的图/.test(text))) {
     reply(`🎬 这次只收到文字，没带图，我这边也找不到对应的图（用户图只在 ${cfg.contextTtlMinutes} 分钟内有效）。` +
       '把要用的图再发一遍，和指令一起发最稳～');
     log('info', `视频提到图片指代但无可用素材，已提示补图: "${text.slice(0, 60)}"`);
@@ -3558,7 +3582,10 @@ async function handleVideoRequest(event, text, isAdminUser, rawRequest = '', opt
     log('info', `视频参考图序号越界（第 ${bad} 张 / 共 ${total} 张）: "${text.slice(0, 60)}"`);
     return;
   }
-  const userImages = sel.uris;
+  let userImages = sel.uris;
+  if (userImages.some((u) => /^data:image\/gif/i.test(u))) {
+    userImages = await Promise.all(userImages.map(gifToPngDataUri));
+  }
 
   // Wan 3.0 的规则：first_frame/last_frame 与 reference_* 素材互斥；人设图属于 reference_image，
   // 所以"让这张图动起来"遇上大肥鱼人设时，把用户图降级成参考图（否则请求会被拒）。
