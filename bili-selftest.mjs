@@ -134,5 +134,10 @@ ok(t.BILI_STRONG_RE.test('评价这个视频'), 'STRONG：这个视频')
 ok(!t.BILI_STRONG_RE.test('如何评价B站股价'), 'STRONG：不误中「B站股价」')
 ok(t.BILI_STRONG_RE.test('B站视频'), 'STRONG：B站视频')
 
+// ---- 卡片后的短确认（2027-01-02 事故：发卡后 @ 说「下」，没被识别成下载意图 → 去了 flash agent）
+for (const [txt, want] of [['下', true], ['下吧', true], ['要', true], ['来', true], ['下载', true], ['下雨了', false], ['下午', false], ['下个视频', false]]) {
+  ok(t.isBiliShortConfirm(txt) === want, `短确认：「${txt}」→ ${want}`)
+}
+
 console.log(failed === 0 ? '\n全部通过（B站意图窗口）' : `\n失败 ${failed} 项`)
 process.exitCode = failed === 0 ? 0 : 1

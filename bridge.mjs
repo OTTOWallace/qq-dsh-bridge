@@ -1628,6 +1628,11 @@ const BILI_INTENT_RE = {
   praise: /(值得|确实|真的很|太好|牛|绝了|好评)/,
 };
 
+// B站卡片暂存后的短确认：「下」「要」「来」等（只在这时才算下载意图，别处不算）
+function isBiliShortConfirm(text) {
+  return /^(下|下吧|下呀|要|要了|来|弄|搞|整|发|下载)$/.test(String(text || '').trim());
+}
+
 /** 判断一句话是不是"把这个视频给我弄下来"的意图。返回 {ok, strength, why} */
 function isBiliDownloadIntent(raw) {
   const t = String(raw || '')
@@ -4901,7 +4906,15 @@ async function handleMessage(event) {
     // 文字里表达了"把这个视频弄下来"：命中 60s 内的卡片就下，否则记下意图等卡片
     if (!biliUrl && biliScopeOk) {
       const plain = extractPlainText(event.message).trim();
-      const hit = isBiliDownloadIntent(plain);
+      let hit = isBiliDownloadIntent(plain);
+      if (!hit.ok && isBiliShortConfirm(plain)) {
+        // 60s 内刚暂存过卡片时的「下」「要」这类一词确认
+        const st0 = biliPrune(biliKeyOf(event), biliCfg.intentWindowMs) || {};
+        if (st0.card && Date.now() - st0.card.at <= biliCfg.intentWindowMs) {
+          hit = { ok: true, strength: 'confirm', why: 'short-confirm' };
+          log('info', `短确认「${plain}」接住 B站 卡片意图`);
+        }
+      }
       if (hit.ok) {
         const key = biliKeyOf(event);
         const windowMs = biliCfg.intentWindowMs;
@@ -5260,7 +5273,7 @@ if (process.env.BRIDGE_SELFTEST || process.env.BRIDGE_E2E) {
     isImageGenerationIntent, isVideoGenerationIntent, classifyMediaIntent, mentionsReferencedImage, hasFreshContextImage,
     sanitizeForSpeech,
     BILI_URL_RE, resolveBiliUrl, extractBilibiliUrl, classifyPrivateBiliIntent, biliPrivateRoute,
-    BILI_STRONG_RE, BILI_PURE_CMD_RE, BILI_PURE_DL_RE,
+    BILI_STRONG_RE, BILI_PURE_CMD_RE, BILI_PURE_DL_RE, isBiliShortConfirm,
     shadowClassify, normAction, ruleRouteOf, vetoReview, VETO_REVIEW,
     contextGen, groupRecent, config,
     getLastToolEvent: () => lastToolEvent,
