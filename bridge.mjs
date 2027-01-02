@@ -1238,9 +1238,29 @@ async function shadowRouter(text, meta = {}) {
 const VETO_REVIEW = {
   enabled: process.env.VETO_ENABLED !== '0',
   kinds: ['image', 'video'],       // 2027-01-02: 五家评审后扩到 video（视频误触发最贵）
-  threshold: Number(process.env.VETO_THRESHOLD) > 0 ? Number(process.env.VETO_THRESHOLD) : 0.85,
-  chats: String(process.env.VETO_CHATS || '').split(',').map((x) => x.trim()).filter(Boolean),  // 空=全部；灰度可填 gxxx,p123
+  threshold: (() => { const v = Number(process.env.VETO_THRESHOLD); return v > 0 && v <= 1 ? v : 0.85; })(),
+  chats: String(process.env.VETO_CHATS || '').split(',').map((x) => x.trim()).filter(Boolean),  // 灰度白名单 gxxx,p123
 };
+let vetoShadowInflight = 0;   // shadowOnly 并发上限（fire-and-forget 防打爆配额）
+
+// hasImage/hasReply 等只记影子（不阻塞主链路、不否决）
+async function vetoShadowBg(text, kind, meta) {
+  if (vetoShadowInflight >= 2) return;
+  vetoShadowInflight++;
+  try {
+    const r = await shadowClassify(text, { attempts: 1, timeoutMs: 4000 });
+    if (!r || typeof r !== 'object') return;
+    const conf = Number(r.confidence);
+    if (!Number.isFinite(conf) || conf < 0 || conf > 1) return;
+    appendFileSync(vetoLogPath(), JSON.stringify({
+      ts: new Date().toISOString(), kind, veto: false,
+      skipped: meta.hasImage ? 'hasImage' : 'hasReply',
+      action: r.action, confidence: conf, reason: r.reason,
+      msg_id: meta.msgId ?? null, chat: meta.chat || null, selftest: meta.selftest === true || undefined,
+      text: String(text).slice(0, 300),
+    }) + '\n', { mode: 0o600 });
+  } catch {} finally { vetoShadowInflight--; }
+}
 function vetoLogPath(now = Date.now()) {
   const d = new Date(now);
   const ymd = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
@@ -1249,20 +1269,23 @@ function vetoLogPath(now = Date.now()) {
 async function vetoReview(text, kind, meta = {}) {
   if (!VETO_REVIEW.enabled) return false;
   if (!VETO_REVIEW.kinds.includes(kind)) return false;
-  if (VETO_REVIEW.chats.length && !VETO_REVIEW.chats.includes(meta.chat)) return false;   // 灰度白名单
-  // 带图 / 引用场景不否决（只看文本的分类器会误杀「换个背景」「照这张画」），但记录影子用于观察
-  const shadowOnly = meta.hasImage || meta.hasReply;
+  if (!meta.selftest) {
+    // 灰度：video 必须显式列入 VETO_CHATS（默认关闭）；image 空白名单=全部
+    if (kind === 'video' && !VETO_REVIEW.chats.includes(meta.chat)) return false;
+    if (VETO_REVIEW.chats.length && !VETO_REVIEW.chats.includes(meta.chat)) return false;
+  }
+  // 带图 / 引用场景不否决（只看文本的分类器会误杀「换个背景」「照这张画」）→ 后台影子记录，不阻塞
+  if (meta.hasImage || meta.hasReply) { void vetoShadowBg(text, kind, meta); return false; }
   try {
     const r = await shadowClassify(text, { attempts: 1, timeoutMs: 4000 });
     if (!r || typeof r !== 'object') return false;
     const norm = normAction(r.action);
     const conf = Number(r.confidence);
     if (!Number.isFinite(conf) || conf < 0 || conf > 1) return false;
-    const veto = !shadowOnly && norm === 'no_media' && conf >= VETO_REVIEW.threshold;
+    const veto = norm === 'no_media' && conf >= VETO_REVIEW.threshold;
     try {
       appendFileSync(vetoLogPath(), JSON.stringify({
         ts: new Date().toISOString(), kind, veto,
-        skipped: shadowOnly ? (meta.hasImage ? 'hasImage' : 'hasReply') : undefined,
         action: r.action, confidence: conf, reason: r.reason,
         msg_id: meta.msgId ?? null, chat: meta.chat || null, selftest: meta.selftest === true || undefined,
         text: String(text).slice(0, 300),
@@ -2305,6 +2328,14 @@ function classifyMediaIntent(text) {
   }
   if (/\d+\s*万字/.test(t) && !hasI0 && !hasV0) return { kind: 'none', why: 'text-length' };
 
+  // 2.5) 完成式陈述（「转成图片发给你了」）不是请求 → none（放所有生成规则之前）
+  // 必须带「发给你/给我/传/已/好了」等完成信号；不能只看句尾「了」——
+  // 「帮我转成图片就行了」「做成图就行了」「导出图片就可以了」都是真实请求，不能误杀。
+  if (/(?:转成|做成|变成|导出|输出|转|做)[^。！？!?\n]{0,6}(?:图片|图|照片|视频|动画|动图|gif)[^。！？!?\n]{0,8}(?:发给你|发给我|发我|发你|发您|传给你|传给我|给你|已(?:经)?|完成|搞定)(?:了)?\s*[。！!~～]?$/i.test(t)
+    || (/^(?:已经|已)/.test(t) && /(?:转成|做成|变成|导出|输出)[^。！？!?\n]{0,6}(?:图片|图|照片|视频|动画|动图|gif)[^。！？!?\n]{0,8}了\s*[。！!~～]?$/i.test(t))) {
+    return { kind: 'none', why: 'past-completion' };
+  }
+
   // 3) 关键词（显式模式词）
   if (/文生视频|图生视频|\bi2v\b|\bt2v\b/.test(t)) return { kind: 'video', why: 'keyword-v2v' };
   if (/文生图|图生图|\bt2i\b/.test(t)) return { kind: 'image', why: 'keyword-t2i' };
@@ -2323,11 +2354,6 @@ function classifyMediaIntent(text) {
   if (/(海报|封面|缩略图|配图|剧照)/.test(t) && /(做|生成|画|来|整)/.test(t)) {
     return { kind: 'image', why: 'cover-art' };
   }
-  // 6.4) 完成式陈述（「转成图片发给你了」）不是请求：转成/做成…图片…了 结尾 → none
-  if (/(?:转成|做成|变成|导出|输出)[^。！？!?\n]{0,6}(?:图片|图|照片)[^。！？!?\n]{0,8}了\s*[。！!~～]?$/.test(t)) {
-    return { kind: 'none', why: 'past-completion' };
-  }
-
   // 6.5) 显式交付产物消歧：图与视频信号同时存在时，按用户明确要的「产物」判。
   //      中文中心语后置（"动画人设的图片" → 产物是图片），按词距猜会稳定判错。
   //      素材词（这张图/这个视频）先剔除，它们不是交付物。
@@ -5033,6 +5059,7 @@ async function handleMessage(event) {
   // 自然语言"帮我生成一个…的视频"走阿里云 Wan 3.0 视频生成（优先于生图判断）
   // 私聊：仅管理员；群聊：白���单群内且已 @ 机器人
   const vidCfg = videoConfig();
+  let mediaVetoed = false;   // 视频规则被 veto 后，跳过后面所有自然语言媒体分支，直接进普通对话
   if (vidCfg.enabled && isVideoGenerationIntent(rawText) && (
     (!isGroup && isAdminUser && vidCfg.privateNatural) || (isGroup && vidCfg.groupNatural)
   )) {
@@ -5053,6 +5080,7 @@ async function handleMessage(event) {
     handleVideoRequest(event, _vp ? _vp.prompt : rawText, isAdminUser, rawText).catch((err) => log('error', '视频生成处理异常:', err.message));
     return;
     }
+    mediaVetoed = true;
     log('info', `[veto] 视频规则被否决 → 交回普通对话: "${rawText.slice(0, 60)}"`);
   }
 
@@ -5069,7 +5097,7 @@ async function handleMessage(event) {
     (!isGroup && isAdminUser && imgCfg.privateNatural) ||
     (isGroup && imgCfg.groupNatural)
   );
-  if (naturalOk) {
+  if (!mediaVetoed && naturalOk) {
     const _vetoed = await vetoReview(rawText, 'image', {
       chat: isGroup ? `g${groupId}` : `p${userId}`, msgId: event.message_id ?? null,
       hasImage: hasImage === true,

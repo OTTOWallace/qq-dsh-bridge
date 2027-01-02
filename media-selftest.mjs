@@ -118,5 +118,16 @@ const refCases = [
 ]
 for (const [txt, want] of refCases) ok(t.mentionsReferencedImage(txt) === want, `gif指代：「${txt}」→ ${want}`)
 
+// ---- 完成式陈述排除（复盘：不能只看句尾「了」，真请求要保住）
+const pc = [
+  ['转成图片发给你了', false],
+  ['做成视频发我了', false],
+  ['已经转成图片了', false],
+  ['帮我转成图片就行了', true],
+  ['做成图就行了', true],
+  ['导出图片就可以了', true],
+]
+for (const [txt, want] of pc) ok(t.isImageGenerationIntent(txt) === want, `完成式：「${txt}」→ ${want}`)
+
 console.log(failed === 0 ? '\n全部通过（生图/视频意图）' : `\n失败 ${failed} 项`)
 process.exitCode = failed === 0 ? 0 : 1
