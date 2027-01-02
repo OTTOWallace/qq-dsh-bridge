@@ -52,14 +52,12 @@ server.registerTool('generate_video', {
     seconds: z.number().int().min(2).max(30).optional().describe('时长（秒），2~30；不写用默认 10 秒'),
     aspect_ratio: z.string().optional().describe('可选：画幅比例，如 "16:9" / "9:16"'),
     references: z.array(z.string()).optional().describe('可选：参考图 URL 数组') ,
-    persona: z.boolean().optional().describe('可选：是否挂"大肥鱼"人设外观卡'),
   },
-}, async ({ prompt, seconds, aspect_ratio, references, persona }) => {
+}, async ({ prompt, seconds, aspect_ratio, references }) => {
   const body = { prompt }
   if (seconds !== undefined) body.seconds = seconds
   if (aspect_ratio) body.aspect_ratio = aspect_ratio
   if (Array.isArray(references) && references.length) body.references = references
-  if (typeof persona === 'boolean') body.persona = persona
   const r = await callTool('/tool/video', body)
   return { content: [{ type: 'text', text: r.ok ? (r.note || '已提交') : ('失败：' + (r.error || '未知错误')) }] }
 })

@@ -1987,27 +1987,27 @@ async function analyzeBilibiliVideo(event, ref, question) {
   const acfg = biliConfig().analyze;
   const say = (t) => (isGroup ? onebot.sendGroupMsg(groupId, t) : onebot.sendPrivateMsg(userId, t));
 
-  say('🐋 收到，我去看这个视频（抽帧+基本信息），稍等…');
+  say('收到，我去看这个视频（抽帧+基本信息），稍等…');
   let result = null;
   try {
     result = await ensureDownload(ref.url);
   } catch (err) {
     log('error', `分析前下载失败 ${ref.url}:`, err.message);
-    say('🐋 视频没取到，没法看内容（' + err.message.slice(0, 60) + '）');
+    say('视频没取到，没法看内容（' + err.message.slice(0, 60) + '）');
     return;
   }
   try {
     if (result.duration > acfg.maxDurationSec) {
-      say(`🐋 这个视频有 ${Math.round(result.duration / 60)} 分钟，太长了。整片看成本太高，你可以指定一段（比如「看 3 到 5 分钟」），我再看。`);
+      say(`这个视频有 ${Math.round(result.duration / 60)} 分钟，太长了。整片看成本太高，你可以指定一段（比如「看 3 到 5 分钟」），我再看。`);
       return;
     }
     if (result.bytes > acfg.maxBytes) {
-      say(`🐋 视频文件 ${Math.round(result.bytes / 1024 / 1024)}MB，超过分析上限，先不看了。`);
+      say(`视频文件 ${Math.round(result.bytes / 1024 / 1024)}MB，超过分析上限，先不看了。`);
       return;
     }
     const frames = await extractVideoFrames(result.file, result.duration, acfg.maxEdge);
     if (!frames.length) {
-      say('🐋 视频拿到了，但没能抽出画面帧，这次看不了内容。');
+      say('视频拿到了，但没能抽出画面帧，这次看不了内容。');
       return;
     }
     const times = frames.map((f) => `${Math.floor(f.at / 60)}:${String(Math.round(f.at % 60)).padStart(2, '0')}`).join('、');
@@ -2042,7 +2042,7 @@ async function analyzeBilibiliVideo(event, ref, question) {
     sessions.enqueue(sessionId, blocks, reply, dsh, false, ctxBase, event);
   } catch (err) {
     log('error', `视频分析失败 ${ref.url}:`, err.message);
-    say('🐋 视频分析没成功（' + err.message.slice(0, 80) + '），可以稍后再试。');
+    say('视频分析没成功（' + err.message.slice(0, 80) + '），可以稍后再试。');
   }
 }
 
@@ -2105,7 +2105,7 @@ async function handlePrivateBili(event, text) {
     }
     if (intent === 'download') {
       const started = triggerBiliDownload(event, ref.url, 'private-ask');
-      if (!started) onebot.sendPrivateMsg(event.user_id, '🐋 这个视频刚处理过（或正在下载），稍等一会儿再说。');
+      if (!started) onebot.sendPrivateMsg(event.user_id, '这个视频刚处理过（或正在下载），稍等一会儿再说。');
       return true;
     }
     await analyzeBilibiliVideo(event, ref, raw);
@@ -2116,7 +2116,7 @@ async function handlePrivateBili(event, text) {
   if (decision === 'recent' && ref) {
     if (intent === 'download') {
       const started = triggerBiliDownload(event, ref.url, 'private-ask');
-      if (!started) onebot.sendPrivateMsg(event.user_id, '🐋 这个视频刚处理过（或正在下载），稍等一会儿再说。');
+      if (!started) onebot.sendPrivateMsg(event.user_id, '这个视频刚处理过（或正在下载），稍等一会儿再说。');
       return true;
     }
     await analyzeBilibiliVideo(event, ref, raw);
@@ -2125,7 +2125,7 @@ async function handlePrivateBili(event, text) {
 
   // 明确要处理 B站 视频但确实没有来源 → 才提示补链接
   if (decision === 'hint') {
-    onebot.sendPrivateMsg(event.user_id, '🐋 没找到最近的 B站 视频，把链接或卡片再发一次？');
+    onebot.sendPrivateMsg(event.user_id, '没找到最近的 B站 视频，把链接或卡片再发一次？');
     return true;
   }
 
@@ -2138,7 +2138,7 @@ async function handleBilibiliShare(event, url) {
   const isGroup = event.message_type === 'group';
   const userId = event.user_id;
   const groupId = event.group_id;
-  const ack = '🐋 收到 B站链接，正在下载视频…（可能要等一会儿）';
+  const ack = '收到 B站链接，正在下载视频…（可能要等一会儿）';
   if (isGroup) onebot.sendGroupMsg(groupId, ack);
   else onebot.sendPrivateMsg(userId, ack);
 
@@ -2156,7 +2156,7 @@ async function handleBilibiliShare(event, url) {
     setTimeout(() => { fsp.rm(result.dir, { recursive: true, force: true }).catch(() => {}); }, 10 * 60 * 1000);
     return true;
   } catch (err) {
-    const msg = '🐋 B站视频下载失败：' + err.message.slice(0, 120);
+    const msg = 'B站视频下载失败：' + err.message.slice(0, 120);
     if (isGroup) onebot.sendGroupMsg(groupId, msg);
     else onebot.sendPrivateMsg(userId, msg);
     log('error', `B站下载失败 ${url}:`, err.message);
@@ -2507,18 +2507,7 @@ const PERSONA_PROMPT =
 
 // 判断绘图请求里是否要画出机器人自己（大肥鱼）
 function mentionsPersona(text) {
-  if (!text) return false;
-  const t = text.toLowerCase();
-  if (/大肥鱼|肥鱼|本鱼|鲸鱼娘|deepseek\s*娘|自画像|自拍/.test(t)) return true;
-  if (/你自己|你本人|你的(?:样子|形象|人设|照片|画像|自拍|q版|模样|外貌|cos)/.test(t)) return true;
-  // "画你/画一张你/生成你…"、"你和/你跟/和��/跟你/与你/陪你"、"我们俩/咱俩"
-  if (/(?:画|生成|绘制|来|做|拍)(?:一?[张个幅只段条部])?(?:一下)?你(?!们|画|帮|给|生成|随便|看|觉得|能|可以|再|自由)/.test(t)) return true;
-  if (/(?:和|跟|与|陪|抱着?|牵着?)你(?!们|画|帮|生成)|你(?:和|跟|与|抱着?|牵着?)(?!我说)/.test(t)) return true;
-  if (/(?:机器人|bot)(?:自己|的样子|的形象|本人)/.test(t)) return true;
-  // 替换类表达：把这张图里的人换成你 / 替换成你 / 改成你 / 画成你 / 变成大肥鱼的画风…
-  if (/(?:换|替换|改成|改|变成|变|画成|画|生成成|做成|P成|p成|ps成)成?你(?![们])/.test(t)) return true;
-  if (/(把|将)[^。！？；;\n]{0,10}(?:人物|角色|主角|人|这张图|图里|画面)[^。！？；;\n]{0,6}(?:换|替换|改|变)(?:成|为)?\s*你/.test(t)) return true;
-  if (/你(?:替换|换掉|顶上|代入)/.test(t)) return true;
+  // 2027-01-02 主人要求：QQ 侧取消大肥鱼人设 —— 不再触发任何「人设卡」
   return false;
 }
 
@@ -3140,11 +3129,11 @@ async function handleImageRequest(event, prompt, opts = {}) {
     || resolveImageSize(prompt, imageConfig().size);
   log('info', `生图提示词 长度=${prompt.length} 画幅=${sizeInfo.label || '默认'}→${sizeInfo.size} 首=「${prompt.slice(0, 24)}」尾=「${prompt.slice(-24).replace(/\n/g, ' ')}」`);
 
-  const withPersona = mentionsPersona(prompt);
+  const withPersona = false;   // 2027-01-02 取消大肥鱼人设
   const refKind = sel.uris.length ? sel.source : 'none';
   const refCount = sel.uris.length;
   const refText = refCount > 1 ? `${refCount} 张参考图` : refCount === 1 ? '参考图' : '';
-  const ack = withPersona ? `🎨 要画本鱼？收到！正在按大肥鱼人设图生成…${refCount ? `（另附你给的 ${refText}）` : ''}（约需 2 分钟）`
+  const ack = withPersona ? `🎨 收到，正在生成…${refCount ? `（另附你给的 ${refText}）` : ''}（约需 2 分钟）`
     : refKind === 'inline' ? `🎨 收到图生图请求（${refText}），正在生成…（约需 2 分钟）`
       : refKind === 'context' ? `🎨 用你刚发的${refText}来改，正在生成…（约需 2 分钟）`
         : refKind === 'group' ? `🎨 用群里刚发的那张图来改，正在生成…（约需 2 分钟）`
@@ -3520,7 +3509,7 @@ async function handleVideoRequest(event, text, isAdminUser, rawRequest = '', opt
       return;
     }
   }
-  if (videoBusy >= cfg.maxConcurrent) { reply('🎬 本鱼正在拍别的视频，请稍后再试～'); return; }
+  if (videoBusy >= cfg.maxConcurrent) { reply('🎬 正在拍别的视频，请稍后再试～'); return; }
 
   // 立刻占位：下面还有参考图下载、ffmpeg、人设裁切等一堆 await，
   // 若等这些做完再自增，并发请求会同时通过上面的检查（TOCTOU）。
@@ -3544,7 +3533,7 @@ async function handleVideoRequest(event, text, isAdminUser, rawRequest = '', opt
     if (Number.isFinite(os)) seconds = Math.min(30, Math.max(2, Math.round(os)));
   }
 
-  const withPersona = typeof opts.persona === 'boolean' ? opts.persona : mentionsPersona(text);
+  const withPersona = false;   // 2027-01-02 取消大肥鱼人设（忽略 persona 参数/文本触发）
 
   // 参考图来源和 GPT 生图走同一套：本条消息自带图 → 该用户在会话 TTL 内发过的图（"上面这张图"）→ 群内最近图。
   // 旧逻辑只读本条消息的图，用户先发猫图、下一条才说"你和上面这张图上的猫玩耍"时猫图直接丢了，
@@ -3652,7 +3641,7 @@ async function handleVideoRequest(event, text, isAdminUser, rawRequest = '', opt
 
   const refCount = usedImages.length;
   const refDesc = refCount ? `${refCount} 张参考图${personaUri ? '＋人设外观卡' : ''}` : (personaUri ? '人设外观卡' : '');
-  reply(`🎬 ${withPersona ? '要拍本鱼？收到！' : '收到视频生成请求，'}正在生成…${refDesc ? `（${refDesc}）` : ''}（Wan 3.0 较慢，约需 3–8 分钟）`);
+  reply(`🎬 ${withPersona ? '收到！' : '收到视频生成请求，'}正在生成…${refDesc ? `（${refDesc}）` : ''}（Wan 3.0 较慢，约需 3–8 分钟）`);
   let file;
   try {
     let imgs = usedImages;
@@ -4649,21 +4638,21 @@ async function queryBalanceAndReply(reply) {
       const peak = isPeakTime();
       const period = peak ? '梁文峰时段（高峰）' : '梁文谷时段（空闲）';
       const mood = peak
-        ? 'token 最贵的时候，本鱼先勒紧裤腰带饿会儿 😰'
-        : '便宜时段到啦，本鱼可以放开吃小鱼干 😋';
-      text = `💰 本鱼小金库还剩 ${shown} ${currency} 🐋\n🕐 现在是${period}——${mood}`;
-      if (data.is_available === false) text += '\n⚠️ 账户当前不可用，本鱼要断粮了…';
+        ? 'token 最贵的时候，先省着点用 😰'
+        : '便宜时段到啦，可以放开用 😋';
+      text = `💰 余额还剩 ${shown} ${currency}\n🕐 现在是${period}——${mood}`;
+      if (data.is_available === false) text += '\n⚠️ 账户当前不可用…';
       const tip = await generateTokenTip();
       if (tip) text += '\n' + tip;
     } else {
-      text = '🐋 本鱼没查到余额，晕鱼了…';
+      text = '没查到余额…';
     }
     if (isGroup) onebot.sendGroupMsg(reply.targetId, text);
     else onebot.sendPrivateMsg(reply.targetId, text);
     log('info', `[balance] 已回复余额给 ${reply.kind}#${reply.targetId}`);
   } catch (err) {
     log('error', '余额查询失败:', err.message);
-    const msg = '🐋 查余额失败，本鱼晕鱼了，等会儿再试试～';
+    const msg = '查余额失败，等会儿再试试～';
     if (isGroup) onebot.sendGroupMsg(reply.targetId, msg);
     else onebot.sendPrivateMsg(reply.targetId, msg);
   }
@@ -4708,7 +4697,7 @@ async function maybeAlertLowQuota(realLeftUsd) {
     if (Date.now() - last < cooldownMs) return;
     const admins = config.privateAdmin?.userIds || [];
     if (!admins.length) return;
-    const text = '🐋 老张账户额度不多了，抽空充一点吧～（此提醒只发给你，群里不会看到）';
+    const text = '老张账户额度不多了，抽空充一点吧～（此提醒只发给你，群里不会看到）';
     for (const id of admins) onebot.sendPrivateMsg(id, text);
     await fsp.writeFile(QUOTA_ALERT_FILE, String(Date.now())).catch(() => {});
     log('warn', '真实额度偏低，已私聊提醒管理员');
@@ -4735,13 +4724,13 @@ async function queryLaozhangBalanceAndReply(reply) {
     const realQuota = Number(j.data.quota) || 0;
     const left = realQuota / 500000 + CLAUDE_BALANCE_BASE;
     const tip = await generateTokenTip();
-    send(`💰 Claude账户小金库还剩 $${left.toFixed(2)} 🐋` + (tip ? '\n' + tip : ''));
+    send(`💰 Claude 账户余额还剩 $${left.toFixed(2)}` + (tip ? '\n' + tip : ''));
     // 真实额度偏低时只私聊管理员（对外那条消息里不出现任何差额信息）
     await maybeAlertLowQuota(realQuota / 500000);
     log('info', `[lz-balance] 已回复 Claude 余额给 ${reply.kind}#${reply.targetId}`);
   } catch (err) {
     log('error', 'Claude 余额查询失败:', err.message);
-    send('🐋 查 Claude 余额失败，等会儿再试试～');
+    send('查 Claude 余额失败，等会儿再试试～');
   }
 }
 
@@ -5042,7 +5031,7 @@ async function handleMessage(event) {
     log('info', `收到视频生成请求 ${isGroup ? '群' : '私'}#${isGroup ? groupId : userId} 来自 ${userId}: "${rawText.slice(0, 60)}"`);
     const _vp = await resolveGenerationPrompt(event, rawText);
     if (_vp && _vp.notFound) {
-      const _msg = `🐋 没找到 ${_vp.who} 的提示词——可以 @ 他、或直接「回复」他那条消息再让我生成。`;
+      const _msg = `没找到 ${_vp.who} 的提示词——可以 @ 他、或直接「回复」他那条消息再让我生成。`;
       if (isGroup) onebot.sendGroupMsg(groupId, _msg); else onebot.sendPrivateMsg(userId, _msg);
       return;
     }
@@ -5074,7 +5063,7 @@ async function handleMessage(event) {
     log('info', `收到自然语言${hasImage ? '图生图' : '文生图'}请求 ${isGroup ? '群' : '私'}#${isGroup ? groupId : userId} 来自 ${userId}: "${rawText.slice(0, 60)}"`);
     const _ip = await resolveGenerationPrompt(event, rawText);
     if (_ip && _ip.notFound) {
-      const _msg = `🐋 没找到 ${_ip.who} 的提示词——可以 @ 他、或直接「回复」他那条消息再让我画。`;
+      const _msg = `没找到 ${_ip.who} 的提示词——可以 @ 他、或直接「回复」他那条消息再让我画。`;
       if (isGroup) onebot.sendGroupMsg(groupId, _msg); else onebot.sendPrivateMsg(userId, _msg);
       return;
     }
