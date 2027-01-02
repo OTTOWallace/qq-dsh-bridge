@@ -1237,8 +1237,9 @@ async function shadowRouter(text, meta = {}) {
 // 复核用短超时（4s、不重试），避免拖慢主链路；VETO_ENABLED=0 可关、VETO_THRESHOLD 可调。
 const VETO_REVIEW = {
   enabled: process.env.VETO_ENABLED !== '0',
-  kinds: ['image'],
+  kinds: ['image', 'video'],       // 2027-01-02: 五家评审后扩到 video（视频误触发最贵）
   threshold: Number(process.env.VETO_THRESHOLD) > 0 ? Number(process.env.VETO_THRESHOLD) : 0.85,
+  chats: String(process.env.VETO_CHATS || '').split(',').map((x) => x.trim()).filter(Boolean),  // 空=全部；灰度可填 gxxx,p123
 };
 function vetoLogPath(now = Date.now()) {
   const d = new Date(now);
@@ -1248,18 +1249,20 @@ function vetoLogPath(now = Date.now()) {
 async function vetoReview(text, kind, meta = {}) {
   if (!VETO_REVIEW.enabled) return false;
   if (!VETO_REVIEW.kinds.includes(kind)) return false;
-  // 带图 / 引用场景不做否决：只看文本的分类器会误杀「换个背景」「照这张画」这类图生图
-  if (meta.hasImage || meta.hasReply) return false;
+  if (VETO_REVIEW.chats.length && !VETO_REVIEW.chats.includes(meta.chat)) return false;   // 灰度白名单
+  // 带图 / 引用场景不否决（只看文本的分类器会误杀「换个背景」「照这张画」），但记录影子用于观察
+  const shadowOnly = meta.hasImage || meta.hasReply;
   try {
     const r = await shadowClassify(text, { attempts: 1, timeoutMs: 4000 });
     if (!r || typeof r !== 'object') return false;
     const norm = normAction(r.action);
     const conf = Number(r.confidence);
     if (!Number.isFinite(conf) || conf < 0 || conf > 1) return false;
-    const veto = norm === 'no_media' && conf >= VETO_REVIEW.threshold;
+    const veto = !shadowOnly && norm === 'no_media' && conf >= VETO_REVIEW.threshold;
     try {
       appendFileSync(vetoLogPath(), JSON.stringify({
         ts: new Date().toISOString(), kind, veto,
+        skipped: shadowOnly ? (meta.hasImage ? 'hasImage' : 'hasReply') : undefined,
         action: r.action, confidence: conf, reason: r.reason,
         msg_id: meta.msgId ?? null, chat: meta.chat || null, selftest: meta.selftest === true || undefined,
         text: String(text).slice(0, 300),
@@ -2320,6 +2323,11 @@ function classifyMediaIntent(text) {
   if (/(海报|封面|缩略图|配图|剧照)/.test(t) && /(做|生成|画|来|整)/.test(t)) {
     return { kind: 'image', why: 'cover-art' };
   }
+  // 6.4) 完成式陈述（「转成图片发给你了」）不是请求：转成/做成…图片…了 结尾 → none
+  if (/(?:转成|做成|变成|导出|输出)[^。！？!?\n]{0,6}(?:图片|图|照片)[^。！？!?\n]{0,8}了\s*[。！!~～]?$/.test(t)) {
+    return { kind: 'none', why: 'past-completion' };
+  }
+
   // 6.5) 显式交付产物消歧：图与视频信号同时存在时，按用户明确要的「产物」判。
   //      中文中心语后置（"动画人设的图片" → 产物是图片），按词距猜会稳定判错。
   //      素材词（这张图/这个视频）先剔除，它们不是交付物。
@@ -5028,6 +5036,12 @@ async function handleMessage(event) {
   if (vidCfg.enabled && isVideoGenerationIntent(rawText) && (
     (!isGroup && isAdminUser && vidCfg.privateNatural) || (isGroup && vidCfg.groupNatural)
   )) {
+    const _vv = await vetoReview(rawText, 'video', {
+      chat: isGroup ? `g${groupId}` : `p${userId}`, msgId: event.message_id ?? null,
+      hasImage: hasImage === true,
+      hasReply: Array.isArray(event.message) && event.message.some((x) => x && x.type === 'reply'),
+    });
+    if (!_vv) {
     log('info', `收到视频生成请求 ${isGroup ? '群' : '私'}#${isGroup ? groupId : userId} 来自 ${userId}: "${rawText.slice(0, 60)}"`);
     const _vp = await resolveGenerationPrompt(event, rawText);
     if (_vp && _vp.notFound) {
@@ -5038,6 +5052,8 @@ async function handleMessage(event) {
     if (_vp) log('info', `视频提示词来源=${_vp.source}${_vp.who ? '（' + _vp.who + '）' : ''} ${_vp.chars} 字`);
     handleVideoRequest(event, _vp ? _vp.prompt : rawText, isAdminUser, rawText).catch((err) => log('error', '视频生成处理异常:', err.message));
     return;
+    }
+    log('info', `[veto] 视频规则被否决 → 交回普通对话: "${rawText.slice(0, 60)}"`);
   }
 
   const imgCfg = imageConfig();
